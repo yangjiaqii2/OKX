@@ -432,7 +432,7 @@ public class OrderConfirmService {
                 : request.minRiskRewardRatio();
         var limits = new PlanExecutionRisk.Limits(budget, order.marginAmount(),
                 account == null ? BigDecimal.ZERO : account.availableBalance(),
-                order.leverage(), minNetRatio, request);
+                order.leverage(), minNetRatio, request, agentManaged);
         return executionRisk.estimate(intent, limits, automatic);
     }
 

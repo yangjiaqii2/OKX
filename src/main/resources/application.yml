@@ -152,7 +152,7 @@ quant:
       min-volume-24h-usdt: 2000000
       max-spread-bps: 8
       min-depth-usdt: ${QUANT_AGENT_MIN_DEPTH_USDT:5000}
-      max-depth-usage-rate: 0.20
+      max-depth-usage-rate: ${QUANT_AGENT_MAX_DEPTH_USAGE_RATE:0.60}
       max-funding-abs: 0.0015
       max-wick-ratio: 0.55
       max-24h-range-pct: 40
@@ -245,7 +245,7 @@ quant:
         - ETH-USDT-SWAP
     pre-confirm-refresh:
       enabled: true
-      max-price-deviation-pct: 0.25
+      max-price-deviation-pct: ${QUANT_AGENT_MAX_PRICE_DEVIATION_PCT:0.50}
       max-spread-pct: 0.05
       reject-if-5m-reverse: true
       reject-if-btc-reverse: true

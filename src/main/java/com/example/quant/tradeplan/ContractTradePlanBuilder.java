@@ -319,7 +319,7 @@ public class ContractTradePlanBuilder {
                     agentProperties.takeProfit().tp2Ratio(), agentProperties.takeProfit().tp3Ratio(), "trade-plan-v1");
             BigDecimal minNetRatio = overrides != null ? MIN_AGENT_WEIGHTED_NET_RISK_REWARD : MIN_RISK_REWARD;
             var limits = new PlanExecutionRisk.Limits(risk.maxLossAmount(), tradePlan.suggestedMargin(),
-                    usableBalance(account), tradePlan.suggestedLeverage(), minNetRatio, riskRequest);
+                    usableBalance(account), tradePlan.suggestedLeverage(), minNetRatio, riskRequest, overrides != null);
             var estimate = executionRisk.estimate(intent, limits, automatic);
             if (!estimate.accepted()) {
                 return rejectPlan(candidate, gateWarnings, draft, estimate.denial());

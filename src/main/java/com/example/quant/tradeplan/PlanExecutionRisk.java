@@ -37,7 +37,13 @@ public class PlanExecutionRisk {
     }
 
     public record Limits(BigDecimal riskBudget, BigDecimal maxMargin, BigDecimal availableBalance,
-                         int leverage, BigDecimal minimumRatio, ContractRiskRequest riskRequest) {}
+                         int leverage, BigDecimal minimumRatio, ContractRiskRequest riskRequest,
+                         boolean useActualFundingCost) {
+        public Limits(BigDecimal riskBudget, BigDecimal maxMargin, BigDecimal availableBalance,
+                      int leverage, BigDecimal minimumRatio, ContractRiskRequest riskRequest) {
+            this(riskBudget, maxMargin, availableBalance, leverage, minimumRatio, riskRequest, false);
+        }
+    }
 
     public record Estimate(CanonicalExecutablePlan executable, BigDecimal baseQuantity,
                            BigDecimal margin, String denial) {
@@ -115,9 +121,13 @@ public class PlanExecutionRisk {
             }
         }
 
+        BigDecimal fundingBuffer = limits.useActualFundingCost()
+                && limits.riskRequest() != null && limits.riskRequest().fundingRate() != null
+                ? limits.riskRequest().fundingRate().abs().max(new BigDecimal("0.0002"))
+                : properties.market().maxFundingAbs();
         BigDecimal costRate = fees.roundTrip().max(properties.profitProtection().roundTripFeePct().movePointLeft(2))
                 .add(properties.profitProtection().estimatedSlippagePct().movePointLeft(2))
-                .add(properties.market().maxFundingAbs());
+                .add(fundingBuffer);
         BigDecimal finalTarget = compiled.takeProfitLegs().get(compiled.takeProfitLegs().size() - 1)
                 .executableTargetPrice();
         BigDecimal stopMove = riskEntry.subtract(stop).abs();

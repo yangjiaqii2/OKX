@@ -93,7 +93,7 @@ export function RuntimeStatusBar() {
             <p className="mb-2 text-sm font-semibold">{t('运行状态')}</p>
             <div className="space-y-1.5">
               <RuntimeItem label="REST" value={status.okxRest} />
-              <RuntimeItem label="PUB WS" value={status.publicWebSocket} />
+              <RuntimeItem label="MARKET" value={status.publicWebSocket === 'NOT_IMPLEMENTED' ? 'REST_POLLING' : status.publicWebSocket} />
               <RuntimeItem label="PRIV WS" value={status.privateWebSocket} reason={status.privateWebSocketReason} />
               <RuntimeItem label="STRAT" value={status.strategyEngine} />
               <RuntimeItem label="EXEC" value={status.tradingEngine} reason={status.tradingReason} />
@@ -112,7 +112,7 @@ export function RuntimeStatusBar() {
 function RuntimeItem({ label, value, reason, danger = false }: { label: string; value: string; reason?: string; danger?: boolean }) {
   useLanguage();
   const bad = danger || failedStates.includes(value);
-  const good = tradableEngineStates.includes(value) || ['CONNECTED', 'AUTO_RUNNING', 'RECENT_WINDOW_SYNCED'].includes(value);
+  const good = tradableEngineStates.includes(value) || ['CONNECTED', 'AUTO_RUNNING', 'RECENT_WINDOW_SYNCED', 'REST_POLLING'].includes(value);
   const warn = limitedEngineStates.includes(value) || ['NOT_IMPLEMENTED', 'UNBOUND', 'UNKNOWN', 'RECONNECTING', 'AUTO_DISABLED_BY_CONFIG', 'SHADOW_RUNNING'].includes(value);
   const color = bad ? 'text-down' : good ? 'text-up' : warn ? 'text-warning' : 'text-muted';
   return (
@@ -133,6 +133,7 @@ function modeLabel(value: string) {
 function displayValue(value: string) {
   const labels: Record<string, string> = {
     NOT_IMPLEMENTED: t('未接入'),
+    REST_POLLING: t('REST 轮询'),
     READY: t('就绪'),
     MANUAL_CONFIRM: t('人工确认'),
     SHADOW_ONLY: t('Shadow 观察'),

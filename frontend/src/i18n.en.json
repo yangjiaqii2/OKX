@@ -631,6 +631,7 @@
   "模拟交易": "Demo Trading",
   "交易禁用": "Trading Disabled",
   "未接入": "Not Connected",
+  "REST 轮询": "REST Polling",
   "仅监控": "Monitoring Only",
   "已启用": "Enabled",
   "已连接": "Connected",

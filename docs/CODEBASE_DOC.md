@@ -1,5 +1,16 @@
 # OKX 量化交易系统代码库说明
 
+### 2026-11-28 - 放宽盘口占用率至 60%、修复成本率/实际保证金回写、支持防撞单备选标的与状态栏文案优化
+
+- **变更摘要**：
+  1. 将 `application.yml` 中 `quant.agent.market.max-depth-usage-rate` 从 `0.20` 提升至 `${QUANT_AGENT_MAX_DEPTH_USAGE_RATE:0.60}`，并在 `TradingAgentOrchestrator` 下单后回写 `PendingOrder` 缩量后的真实保证金与实际杠杆至决策摘要与「自动交易记录」。
+  2. 优化 `PlanExecutionRisk` 单笔成本计算：存在真实标的资金费率时采用 `max(|actualFundingRate|, 0.0002)`，不再无条件叠加全局极限资金费率 `0.15%` 导致主流币（ETH/SOL）加权净盈亏比被压低；同时将 `application.yml` 中 `max-price-deviation-pct` 从 `0.25` 放宽至 `${QUANT_AGENT_MAX_PRICE_DEVIATION_PCT:0.50}`。
+  3. 在 `TradingAgentOrchestrator` 中支持 LLM 返回 `backupInstId`（防撞单备选标的）：当同账户排他锁冲突时自动无缝切换至备选标的继续风控与下单；同时为评估冷却增加 20 秒宽容窗口（`intervalMinutes * 60 - 20`），避免每次差几秒顺延到下一轮扫盘。
+  4. 将前端 `RuntimeStatusBar.tsx` 中易误导的 `PUB WS 未接入` 改为 `MARKET REST 轮询`（绿点正常状态），同步补充 `i18n.en.json`。
+- **涉及文件**：`src/main/resources/application.yml`、`src/main/java/com/example/quant/tradeplan/PlanExecutionRisk.java`、`src/main/java/com/example/quant/agent/platform/TradingAgentOrchestrator.java`、`frontend/src/components/RuntimeStatusBar.tsx`、`frontend/src/i18n.en.json`、`README.md`、`README.en.md`
+- **影响范围**：盘口缩量更贴合用户预算、下单保证金展示与 OKX 实际扣款一致、主流币不再因虚拟 0.15% 资金费率被误拦、多 Agent 并发减少空转、状态栏更清晰。
+- **验证结果**：后端核心单测与前端 `npm --prefix frontend run build` 均通过（0 错误），同步推送至 `origin/main` 并部署至 Miren `local` 集群。
+
 ### 2026-11-28 - 放宽顺势信号过严门槛、打通个人 Agent 建计划硬闸门并提升净盈亏比缓冲
 
 - **变更摘要**：

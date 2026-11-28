@@ -174,7 +174,8 @@ public class TradingAgentOrchestrator {
         if (lastRun == null) {
             return false;
         }
-        return Duration.between(lastRun, now).toSeconds() < intervalMinutes * 60L;
+        long cooldownSeconds = Math.max(30L, intervalMinutes * 60L - 20L);
+        return Duration.between(lastRun, now).toSeconds() < cooldownSeconds;
     }
 
     public AgentRunView runSingleAgentNow(Long agentId) {
@@ -274,6 +275,7 @@ public class TradingAgentOrchestrator {
 
             String action = llmJson.path("action").asText("SKIP").trim().toUpperCase();
             String pickedInstId = llmJson.path("instId").asText("").trim().toUpperCase();
+            String backupInstId = llmJson.path("backupInstId").asText("").trim().toUpperCase();
             String llmReason = llmJson.path("reason").asText("模型未提供说明").trim();
 
             if (!"TRADE".equals(action) || pickedInstId.isEmpty()) {
@@ -304,14 +306,29 @@ public class TradingAgentOrchestrator {
                     "模型 " + llmModel + " 选择 " + selectedInstId + " (" + selectedDirection + "): " + truncate(llmReason, 280),
                     elapsedMs(llmStart)));
 
-            // Step 3: Deterministic Risk Gate + Same-Account Symbol Exclusivity
+            // Step 3: Deterministic Risk Gate + Same-Account Symbol Exclusivity (with backupInstId fallback)
             long gateStart = System.nanoTime();
             if (!userClaimedSymbols.add(selectedInstId)) {
-                decision = "BLOCKED";
-                errorCode = "SKIPPED_SYMBOL_OWNED_BY_OTHER_AGENT";
-                summaryReason = "同账户已有其他 Agent 占用 " + selectedInstId + "，触发币种排他锁跳过";
-                steps.add(new AgentRunStep(stepNo++, "RISK_GATE", "BLOCKED", summaryReason, elapsedMs(gateStart)));
-                return persistRun(agent, scanId, decision, selectedInstId, selectedDirection, llmModel, summaryReason, errorCode, steps, elapsedMs(startedAt));
+                ContractCandidate backupCandidate = (!backupInstId.isEmpty() && !backupInstId.equalsIgnoreCase(selectedInstId))
+                        ? filtered.stream().filter(c -> backupInstId.equalsIgnoreCase(c.instId())).findFirst().orElse(null)
+                        : null;
+                if (backupCandidate != null && userClaimedSymbols.add(backupCandidate.instId())) {
+                    String originalInstId = selectedInstId;
+                    chosen = backupCandidate;
+                    chosenCandidate = backupCandidate;
+                    selectedInstId = backupCandidate.instId();
+                    selectedDirection = backupCandidate.trendDirection() == DirectionBias.BEARISH ? "SHORT" : "LONG";
+                    steps.add(new AgentRunStep(stepNo++, "RISK_GATE", "PASSED",
+                            "首选标的 " + originalInstId + " 已被同账户其他 Agent 占用，已自动切换至备选标的 "
+                                    + selectedInstId + " (" + selectedDirection + ")",
+                            elapsedMs(gateStart)));
+                } else {
+                    decision = "BLOCKED";
+                    errorCode = "SKIPPED_SYMBOL_OWNED_BY_OTHER_AGENT";
+                    summaryReason = "同账户已有其他 Agent 占用 " + selectedInstId + "，触发币种排他锁跳过";
+                    steps.add(new AgentRunStep(stepNo++, "RISK_GATE", "BLOCKED", summaryReason, elapsedMs(gateStart)));
+                    return persistRun(agent, scanId, decision, selectedInstId, selectedDirection, llmModel, summaryReason, errorCode, steps, elapsedMs(startedAt));
+                }
             }
 
             if (agent.getRunMode() != TradingAgentRunMode.PAPER
@@ -388,19 +405,30 @@ public class TradingAgentOrchestrator {
                         summaryReason = "AUTO 交易计划被风控拦截（降级为观察）：" + summarizeWatchPlan(plan);
                         steps.add(new AgentRunStep(stepNo++, "EXECUTION", "BLOCKED", summaryReason, elapsedMs(execStart)));
                     } else {
+                        PendingOrder[] createdOrderRef = new PendingOrder[1];
                         OrderExecutionResult execResult = AuthUserContext.callAs(agent.getUserName(), () -> {
                             PendingOrder pending = pendingOrderService.createPendingOrder(MarketType.OKX_SWAP, plan);
+                            createdOrderRef[0] = pending;
                             return orderConfirmService.confirmAgentAuto(
                                     pending.id(), perTradeMargin, agent.getMaxLeverage(),
                                     agent.getMaxSingleLossPct(), agent.getMaxDailyLossPct());
                         });
-                        recordedMargin = perTradeMargin;
-                        recordedLeverage = plan.suggestedLeverage();
+                        PendingOrder createdOrder = createdOrderRef[0];
+                        BigDecimal actualMargin = createdOrder != null && createdOrder.marginAmount() != null
+                                && createdOrder.marginAmount().signum() > 0
+                                ? createdOrder.marginAmount().setScale(2, RoundingMode.HALF_UP)
+                                : perTradeMargin;
+                        int actualLeverage = createdOrder != null && createdOrder.leverage() > 0
+                                ? createdOrder.leverage()
+                                : plan.suggestedLeverage();
+                        recordedMargin = actualMargin;
+                        recordedLeverage = actualLeverage;
                         recordedOkxOrderId = execResult.externalOrderId();
                         decision = execResult.executed() ? "AUTO_ORDER_EXECUTED" : "BLOCKED";
                         summaryReason = (execResult.executed() ? "AUTO 自动下单已提交" : "AUTO 下单被风控/网关拦截")
                                 + " (" + selectedInstId + " " + selectedDirection
-                                + ", 保证金 " + perTradeMargin.toPlainString() + " USDT"
+                                + ", 实际保证金 " + actualMargin.toPlainString() + " USDT"
+                                + ", " + actualLeverage + "x"
                                 + (execResult.message() != null ? ", " + truncate(execResult.message(), 160) : "") + ")";
                         steps.add(new AgentRunStep(stepNo++, "EXECUTION", execResult.executed() ? "PASSED" : "BLOCKED",
                                 summaryReason, elapsedMs(execStart)));
@@ -501,7 +529,7 @@ public class TradingAgentOrchestrator {
     private static String buildSystemPrompt(TradingAgentEntity agent, boolean toolCallingEnabled) {
         String base = agent.getSystemPrompt()
                 + "\n\n【强制输出协议】你必须且只能输出严格 JSON 对象，不要包含 Markdown 代码块或多余文字："
-                + "\n最终决策格式：{\"action\":\"TRADE\"|\"SKIP\",\"instId\":\"候选中的合约ID或空字符串\",\"reason\":\"简明中文理由(80字以内)\"}";
+                + "\n最终决策格式：{\"action\":\"TRADE\"|\"SKIP\",\"instId\":\"首选合约ID或空字符串\",\"backupInstId\":\"备选合约ID或空字符串(多候选时强烈建议填写防撞单)\",\"reason\":\"简明中文理由(80字以内)\"}";
         if (toolCallingEnabled) {
             base += "\n在最终决策前，你最多可调用 2 次只读查证工具（严禁下单工具），格式："
                     + "{\"action\":\"TOOL_CALL\",\"tool\":\"inspect_candidate_detail\"|\"inspect_symbol_history\",\"instId\":\"候选中的合约ID\",\"reason\":\"查证目的\"}";
