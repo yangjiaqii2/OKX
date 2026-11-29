@@ -114,8 +114,10 @@ public class DailyRiskService {
         if (state.getEntryCount() >= Math.max(0, properties.risk().maxDailyTrades())) {
             return Decision.blocked("MAX_DAILY_TRADES_REACHED");
         }
+        long lossResetMinutes = Math.max(60L, Math.max(0L, properties.risk().cooldownMinutesAfterLoss()) * 2L);
         if (state.getConsecutiveLosses() > 0 && state.getLastLossAt() != null
-                && tradingDayResolver.tradingDate(state.getLastLossAt()).isBefore(day)) {
+                && (tradingDayResolver.tradingDate(state.getLastLossAt()).isBefore(day)
+                || Duration.between(state.getLastLossAt(), effectiveNow).toMinutes() >= lossResetMinutes)) {
             state.setConsecutiveLosses(0);
             state.setUpdatedAt(effectiveNow);
             states.save(state);
@@ -186,6 +188,22 @@ public class DailyRiskService {
 
     public boolean awaitsOutcome(String owner, String entryKey) {
         return claims.existsByUserNameAndEntryKeyAndOutcomeRecordedFalse(owner, entryKey);
+    }
+
+    @Transactional
+    public void resetDailyLock(String owner, Instant now) {
+        if (owner == null || owner.isBlank()) {
+            return;
+        }
+        Instant effectiveNow = now == null ? Instant.now() : now;
+        LocalDate day = tradingDayResolver.tradingDate(effectiveNow);
+        states.findForUpdate(owner, day).ifPresent(state -> {
+            state.setConsecutiveLosses(0);
+            state.setLastLossAt(null);
+            state.setEntryCount(0);
+            state.setUpdatedAt(effectiveNow);
+            states.save(state);
+        });
     }
 
     private DailyRiskStateEntity latestState(String owner) {

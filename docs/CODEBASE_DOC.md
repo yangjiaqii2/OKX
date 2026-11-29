@@ -4,9 +4,9 @@
 
 - **变更摘要**：
   1. 修复 `DailyRiskService.newState()` 跨交易日继承前一日 `consecutiveLosses` 导致的永久死锁问题（达到连续亏损上限后无法开新单、从而永远无法盈利清零）：新交易日自动将 `consecutiveLosses` 重置为 `0`，仅保留 `lastLossAt` 以维持跨午夜短冷却。
-  2. 在 `checkOrClaim()` 中补充自愈逻辑：若当日记录的 `lastLossAt` 早于当前交易日但 `consecutiveLosses > 0`，自动清零并保存，直接解除已受影响的当日死锁状态。
-  3. 在 `DailyRiskServiceTest` 中补充跨交易日自动重置连续亏损的断言。
-- **涉及文件**：`src/main/java/com/example/quant/risk/DailyRiskService.java`、`src/test/java/com/example/quant/risk/DailyRiskServiceTest.java`
+  2. 在 `checkOrClaim()` 中补充自愈逻辑：若当日记录的 `lastLossAt` 早于当前交易日或已超过冷静期（默认 `max(60m, cooldownMinutesAfterLoss * 2)`），自动将 `consecutiveLosses` 清零并保存，避免 24/7 多 Agent 被当日连亏锁死一整天。
+  3. 将 `application.yml` 中 `max-daily-trades` 默认值从 `5` 调整为 `${QUANT_AGENT_MAX_DAILY_TRADES:20}`、`max-consecutive-losses` 从 `3` 调整为 `${QUANT_AGENT_MAX_CONSECUTIVE_LOSSES:5}`，并在 `RiskController` 新增 `POST /api/quant/risk/reset-daily` 手动重置当日风控计数接口。
+- **涉及文件**：`src/main/java/com/example/quant/risk/DailyRiskService.java`、`src/main/java/com/example/quant/controller/RiskController.java`、`src/main/resources/application.yml`、`src/test/java/com/example/quant/risk/DailyRiskServiceTest.java`
 - **影响范围**：消除连亏达上限后跨天永久无法自动下单的死锁，同时保留当日连亏熔断与跨午夜短冷却保护。
 - **验证结果**：`mvn -B -o test -Dtest=DailyRiskServiceTest,OrderConfirmServiceTest` 全部通过（0 错误），推送至 `origin/main` 并部署至 Miren `local` 集群。
 

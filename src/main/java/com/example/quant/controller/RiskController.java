@@ -10,15 +10,18 @@ import com.example.quant.agent.platform.TradingAgentStatus;
 import com.example.quant.auth.AuthUserContext;
 import com.example.quant.config.AgentProperties;
 import com.example.quant.config.TradingProperties;
+import com.example.quant.risk.DailyRiskService;
 import com.example.quant.system.SystemControlService;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
@@ -31,6 +34,7 @@ public class RiskController {
     private TradingAgentRepository agentRepository;
     private AgentRunRepository agentRunRepository;
     private AgentProperties agentProperties;
+    private DailyRiskService dailyRiskService;
 
     public RiskController(SystemControlService systemControlService, TradingProperties tradingProperties) {
         this.systemControlService = systemControlService;
@@ -42,12 +46,23 @@ public class RiskController {
             AccountSnapshotService accountSnapshotService,
             TradingAgentRepository agentRepository,
             AgentRunRepository agentRunRepository,
-            AgentProperties agentProperties
+            AgentProperties agentProperties,
+            DailyRiskService dailyRiskService
     ) {
         this.accountSnapshotService = accountSnapshotService;
         this.agentRepository = agentRepository;
         this.agentRunRepository = agentRunRepository;
         this.agentProperties = agentProperties;
+        this.dailyRiskService = dailyRiskService;
+    }
+
+    @PostMapping("/reset-daily")
+    public Map<String, Object> resetDailyLock() {
+        String owner = AuthUserContext.currentUsername().orElse(null);
+        if (owner != null && dailyRiskService != null) {
+            dailyRiskService.resetDailyLock(owner, Instant.now());
+        }
+        return Map.of("reset", true, "user", owner == null ? "" : owner, "at", Instant.now().toString());
     }
 
     @GetMapping("/status")
