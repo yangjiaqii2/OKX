@@ -84,6 +84,8 @@ class DailyRiskServiceTest {
         assertThat(fixture.service().checkRound("alice", equity, start.plusSeconds(4000)).reason())
                 .isEqualTo("MAX_CONSECUTIVE_LOSSES_REACHED");
         assertThat(fixture.service().checkRound("bob", equity, start.plusSeconds(4000)).allowed()).isTrue();
+        // Next trading day automatically resets consecutive losses to prevent permanent deadlock.
+        assertThat(fixture.service().checkRound("alice", equity, Instant.parse("2026-08-11T16:01:00Z")).allowed()).isTrue();
     }
 
     @Test

@@ -1,5 +1,15 @@
 # OKX 量化交易系统代码库说明
 
+### 2026-11-29 - 修复 DailyRiskService 连续亏损跨交易日永久死锁 Bug
+
+- **变更摘要**：
+  1. 修复 `DailyRiskService.newState()` 跨交易日继承前一日 `consecutiveLosses` 导致的永久死锁问题（达到连续亏损上限后无法开新单、从而永远无法盈利清零）：新交易日自动将 `consecutiveLosses` 重置为 `0`，仅保留 `lastLossAt` 以维持跨午夜短冷却。
+  2. 在 `checkOrClaim()` 中补充自愈逻辑：若当日记录的 `lastLossAt` 早于当前交易日但 `consecutiveLosses > 0`，自动清零并保存，直接解除已受影响的当日死锁状态。
+  3. 在 `DailyRiskServiceTest` 中补充跨交易日自动重置连续亏损的断言。
+- **涉及文件**：`src/main/java/com/example/quant/risk/DailyRiskService.java`、`src/test/java/com/example/quant/risk/DailyRiskServiceTest.java`
+- **影响范围**：消除连亏达上限后跨天永久无法自动下单的死锁，同时保留当日连亏熔断与跨午夜短冷却保护。
+- **验证结果**：`mvn -B -o test -Dtest=DailyRiskServiceTest,OrderConfirmServiceTest` 全部通过（0 错误），推送至 `origin/main` 并部署至 Miren `local` 集群。
+
 ### 2026-11-28 - 放宽盘口占用率至 60%、修复成本率/实际保证金回写、支持防撞单备选标的与状态栏文案优化
 
 - **变更摘要**：

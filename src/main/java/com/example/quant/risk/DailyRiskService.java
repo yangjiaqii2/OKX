@@ -114,6 +114,12 @@ public class DailyRiskService {
         if (state.getEntryCount() >= Math.max(0, properties.risk().maxDailyTrades())) {
             return Decision.blocked("MAX_DAILY_TRADES_REACHED");
         }
+        if (state.getConsecutiveLosses() > 0 && state.getLastLossAt() != null
+                && tradingDayResolver.tradingDate(state.getLastLossAt()).isBefore(day)) {
+            state.setConsecutiveLosses(0);
+            state.setUpdatedAt(effectiveNow);
+            states.save(state);
+        }
         if (state.getConsecutiveLosses() >= Math.max(0, properties.risk().maxConsecutiveLosses())) {
             return Decision.blocked("MAX_CONSECUTIVE_LOSSES_REACHED");
         }
@@ -192,8 +198,9 @@ public class DailyRiskService {
         state.setUserName(owner);
         state.setTradeDay(day);
         state.setStartingEquity(equity);
+        // 跨交易日重置连续亏损计数（避免永久死锁），仅保留最近一次亏损时间以延续跨午夜短冷却。
         if (previous != null && previous.getTradeDay().isBefore(day)) {
-            state.setConsecutiveLosses(previous.getConsecutiveLosses());
+            state.setConsecutiveLosses(0);
             state.setLastLossAt(previous.getLastLossAt());
         }
         state.setUpdatedAt(now);
