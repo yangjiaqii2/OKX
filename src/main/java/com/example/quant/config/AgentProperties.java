@@ -6,15 +6,18 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.validation.annotation.Validated;
 
-@ConfigurationProperties(prefix = "quant.agent")
+@Validated
+@ConfigurationProperties(prefix = "quant.agent", ignoreUnknownFields = false)
 public class AgentProperties {
     private boolean enabled = false;
     private String mode = "MANUAL_CONFIRM";
     private int scanIntervalSeconds = 300;
     private int riskBlockScanIntervalSeconds = 1800;
-    private int topCandidateLimit = 10;
+    private int topCandidateLimit = 20;
     private AiSelection aiSelection = new AiSelection();
+    private Evaluation evaluation = new Evaluation();
     private AutoTrade autoTrade = new AutoTrade();
     private Score score = new Score();
     private Market market = new Market();
@@ -95,6 +98,14 @@ public class AgentProperties {
 
     public void setAiSelection(AiSelection aiSelection) {
         this.aiSelection = aiSelection == null ? new AiSelection() : aiSelection;
+    }
+
+    public Evaluation evaluation() {
+        return evaluation;
+    }
+
+    public void setEvaluation(Evaluation evaluation) {
+        this.evaluation = evaluation == null ? new Evaluation() : evaluation;
     }
 
     public AutoTrade autoTrade() {
@@ -1860,6 +1871,10 @@ public class AgentProperties {
             return deepAnalysisLimit;
         }
 
+        public Integer getDeepAnalysisLimit() {
+            return deepAnalysisLimit;
+        }
+
         public void setDeepAnalysisLimit(Integer deepAnalysisLimit) {
             this.deepAnalysisLimit = deepAnalysisLimit;
         }
@@ -2195,6 +2210,63 @@ public class AgentProperties {
             public void setRateLimitPerMinute(int rateLimitPerMinute) {
                 this.rateLimitPerMinute = rateLimitPerMinute;
             }
+        }
+    }
+
+    public static class Evaluation {
+        private int intervalSeconds = 300;
+        private long aiEntryTrackingIntervalMs = 60_000L;
+        private long outcomeReconciliationIntervalMs = 120_000L;
+        private int outcomeReconciliationBatchSize = 100;
+        private long outcomeReconciliationRetryDelayMs = 300_000L;
+        private long outcomeReconciliationStuckThresholdMs = 21_600_000L;
+
+        public int intervalSeconds() {
+            return intervalSeconds;
+        }
+
+        public void setIntervalSeconds(int intervalSeconds) {
+            this.intervalSeconds = intervalSeconds;
+        }
+
+        public long aiEntryTrackingIntervalMs() {
+            return aiEntryTrackingIntervalMs;
+        }
+
+        public void setAiEntryTrackingIntervalMs(long aiEntryTrackingIntervalMs) {
+            this.aiEntryTrackingIntervalMs = aiEntryTrackingIntervalMs;
+        }
+
+        public long outcomeReconciliationIntervalMs() {
+            return outcomeReconciliationIntervalMs;
+        }
+
+        public void setOutcomeReconciliationIntervalMs(long outcomeReconciliationIntervalMs) {
+            this.outcomeReconciliationIntervalMs = outcomeReconciliationIntervalMs;
+        }
+
+        public int outcomeReconciliationBatchSize() {
+            return outcomeReconciliationBatchSize;
+        }
+
+        public void setOutcomeReconciliationBatchSize(int outcomeReconciliationBatchSize) {
+            this.outcomeReconciliationBatchSize = outcomeReconciliationBatchSize;
+        }
+
+        public long outcomeReconciliationRetryDelayMs() {
+            return outcomeReconciliationRetryDelayMs;
+        }
+
+        public void setOutcomeReconciliationRetryDelayMs(long outcomeReconciliationRetryDelayMs) {
+            this.outcomeReconciliationRetryDelayMs = outcomeReconciliationRetryDelayMs;
+        }
+
+        public long outcomeReconciliationStuckThresholdMs() {
+            return outcomeReconciliationStuckThresholdMs;
+        }
+
+        public void setOutcomeReconciliationStuckThresholdMs(long outcomeReconciliationStuckThresholdMs) {
+            this.outcomeReconciliationStuckThresholdMs = outcomeReconciliationStuckThresholdMs;
         }
     }
 }

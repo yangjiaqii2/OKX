@@ -9,6 +9,9 @@ import com.example.quant.agent.execution.TradeOrderEntity;
 import com.example.quant.agent.execution.TradeOrderRepository;
 import com.example.quant.agent.review.TradeReviewService;
 import com.example.quant.auth.AuthUserContext;
+import com.example.quant.agent.platform.FixedSymbolExchangeScope;
+import com.example.quant.config.TradingProperties;
+import java.util.function.Supplier;
 import com.example.quant.ledger.TradeFillLedgerService;
 import com.example.quant.ledger.TradeFillEntity;
 import com.example.quant.okxtrade.AlgoFillReconciliation;
@@ -37,6 +40,8 @@ import org.springframework.transaction.annotation.Transactional;
 
 @Service
 public class ClosePositionRecoveryService {
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(ClosePositionRecoveryService.class);
+    private static final List<String> UNRESOLVED = List.of("CLOSE_SUBMITTING", "CLOSE_SUBMIT_UNKNOWN", "CLOSE_SUBMITTED");
     private static final int PROTECTION_CANCEL_MAX_ATTEMPTS = 3;
     private static final List<String> ACTIVE_PROTECTION_STATUSES = List.of(
             "SUBMITTED", "PROTECTION_SUBMITTED", "OPEN", "ACTIVE"
@@ -65,6 +70,7 @@ public class ClosePositionRecoveryService {
     private final OkxOrderGateway okxOrderGateway;
     private final TradeReviewService tradeReviewService;
     private final TradeEventService tradeEventService;
+    @Autowired private TradingProperties trading;
     private DailyRiskService dailyRiskService;
     @Autowired
     private ClosedPositionFunding closedPositionFunding;
@@ -139,36 +145,62 @@ public class ClosePositionRecoveryService {
             return new CloseRecoveryResult(0, retryResult.retried(), retryResult.attentionRequired());
         }
         for (ClosePositionRecordEntity record : submittedRecords) {
-            if (!hasText(record.getCloseOrderId()) && hasText(record.getCloseClOrdId())) {
-                discoverCloseOrder(record);
-            }
-            boolean entrySettled = entrySettledForClose(record);
-            if (hasOpenPosition(record, positions)) {
-                if ("CLOSE_SUBMITTING".equals(record.getStatus())) {
-                    record.setStatus("CLOSE_SUBMIT_UNKNOWN");
-                    record.setErrorMessage("APPLICATION_RESTARTED_DURING_CLOSE_SUBMIT");
-                    record.setUpdatedAt(now);
-                    closePositionRecordRepository.save(record);
-                }
-                continue;
-            }
-            if (!entrySettled || !reconcileCloseExecution(record)) {
-                continue;
-            }
-            record.setStatus("CLOSED");
-            record.setUpdatedAt(now);
-            closePositionRecordRepository.save(record);
-            closeLocalPendingOrder(record);
-            invalidateProtectionOrders(record, now);
-            createTradeReview(record);
-            recordDailyRiskOutcome(record, now);
-            recordEvent(record, TradeEventType.CLOSE_CONFIRMED, "CLOSE_SUBMITTED", "CLOSED",
-                    "CLOSE_CONFIRMED", "OKX当前持仓已消失，平仓确认完成");
-            closed++;
+            boolean finalized = forReceipt(record, () -> finishSubmitted(record, positions, now));
+            if (finalized) closed++;
         }
         closed += closeOrdersWithoutPositions(positions, now);
         repairClosedLedger(now);
         return new CloseRecoveryResult(closed, retryResult.retried(), retryResult.attentionRequired());
+    }
+
+    private boolean finishSubmitted(ClosePositionRecordEntity record, List<PositionSummary> positions, Instant now) {
+        if (record.getFixedSymbolExchangeMode() != null) {
+            try {
+                positions = positionSnapshotService.verifiedPositions();
+            } catch (RuntimeException unknown) {
+                log.warn("Fixed-symbol receipt awaits bound position snapshot receiptId={}", record.getId());
+                return false;
+            }
+        }
+        if (!hasText(record.getCloseOrderId()) && hasText(record.getCloseClOrdId())) {
+            discoverCloseOrder(record);
+        }
+        boolean entrySettled = entrySettledForClose(record);
+        if (hasOpenPosition(record, positions)) {
+            if ("CLOSE_SUBMITTING".equals(record.getStatus())) {
+                record.setStatus("CLOSE_SUBMIT_UNKNOWN");
+                record.setErrorMessage("APPLICATION_RESTARTED_DURING_CLOSE_SUBMIT");
+                record.setUpdatedAt(now);
+                closePositionRecordRepository.save(record);
+            }
+            return false;
+        }
+        if (!entrySettled || !reconcileCloseExecution(record)) {
+            return false;
+        }
+        record.setStatus("CLOSED");
+        record.setUpdatedAt(now);
+        closePositionRecordRepository.save(record);
+        closeLocalPendingOrder(record);
+        invalidateProtectionOrders(record, now);
+        createTradeReview(record);
+        recordDailyRiskOutcome(record, now);
+        recordEvent(record, TradeEventType.CLOSE_CONFIRMED, "CLOSE_SUBMITTED", "CLOSED",
+                "CLOSE_CONFIRMED", "OKX当前持仓已消失，平仓确认完成");
+        return true;
+    }
+
+    private boolean forReceipt(ClosePositionRecordEntity record, Supplier<Boolean> work) {
+        String mode = record.getFixedSymbolExchangeMode();
+        if (mode == null) return work.get();
+        if (!currentUsername().equals(record.getUserName()) || record.getSingleSymbolAgentId() == null) return false;
+        try {
+            FixedSymbolExchangeScope.requireMode(mode, trading == null ? null : trading.mode());
+        } catch (IllegalStateException mismatch) {
+            log.warn("Fixed-symbol receipt awaits original exchange environment receiptId={} mode={}", record.getId(), mode);
+            return false;
+        }
+        return AuthUserContext.withBoundOkxAccount(record.getUserName(), work);
     }
 
     private boolean entrySettledForClose(ClosePositionRecordEntity record) {
@@ -302,7 +334,7 @@ public class ClosePositionRecoveryService {
                 .filter(record -> hasText(record.getCloseClOrdId()))
                 .filter(record -> record.getRealizedPnl() == null || record.getFee() == null)
                 .forEach(record -> {
-                    if (reconcileCloseExecution(record)) {
+                    if (forReceipt(record, () -> reconcileCloseExecution(record))) {
                         record.setUpdatedAt(now);
                         closePositionRecordRepository.save(record);
                     }
@@ -325,10 +357,14 @@ public class ClosePositionRecoveryService {
         return value == null ? BigDecimal.ZERO : value;
     }
 
+    public List<String> ownersWithUnresolvedCloses() {
+        return closePositionRecordRepository.findOwnersWithStatusIn(UNRESOLVED);
+    }
+
     private List<ClosePositionRecordEntity> unresolvedCloseRecords() {
         String username = currentUsername();
         List<ClosePositionRecordEntity> records = new ArrayList<>();
-        for (String status : List.of("CLOSE_SUBMITTING", "CLOSE_SUBMIT_UNKNOWN", "CLOSE_SUBMITTED")) {
+        for (String status : UNRESOLVED) {
             records.addAll(closePositionRecordRepository.findByUserNameAndStatus(username, status));
         }
         return records;
@@ -469,7 +505,7 @@ public class ClosePositionRecoveryService {
         }
         List<ClosePositionRecordEntity> matches = closePositionRecordRepository
                 .findByUserNameAndStatus(currentUsername(), "CLOSED").stream()
-                .filter(record -> record != null && !hasText(record.getPendingOrderId()))
+                .filter(record -> record != null && record.getSingleSymbolAgentId() == null && !hasText(record.getPendingOrderId()))
                 .filter(record -> "MANUAL".equals(record.getSource()))
                 .filter(record -> "COMPLETE".equals(record.getPnlCompleteness()))
                 .filter(record -> Boolean.TRUE.equals(record.getRequestSent()))
@@ -568,6 +604,8 @@ public class ClosePositionRecoveryService {
     }
 
     private void invalidateProtectionOrders(ClosePositionRecordEntity record, Instant now) {
+        // The fixed-symbol engine retires these exact journaled exit legs before its ledger is settled.
+        if (record.getFixedSymbolExchangeMode() != null) return;
         if (tradeOrderRepository == null || !hasText(record.getInstId())) {
             return;
         }

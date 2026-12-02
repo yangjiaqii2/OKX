@@ -1,6 +1,9 @@
 package com.example.quant.account;
 
 import com.example.quant.account.dto.PositionSummary;
+import com.example.quant.agent.platform.TradingAgentEntity;
+import com.example.quant.agent.platform.TradingAgentMode;
+import com.example.quant.agent.platform.TradingAgentRepository;
 import com.example.quant.auth.AuthUserContext;
 import com.example.quant.ledger.TradeFillEntity;
 import com.example.quant.ledger.TradeFillRepository;
@@ -20,6 +23,12 @@ public class PositionReconciliationService {
     private final TradeFillRepository fills;
     private final ExchangePositionRepository positions;
     private final PendingOrderService pendingOrders;
+    private TradingAgentRepository tradingAgents;
+
+    @Autowired(required = false)
+    void configureTradingAgents(TradingAgentRepository tradingAgents) {
+        this.tradingAgents = tradingAgents;
+    }
 
     public PositionReconciliationService(PositionSnapshotService snapshots, TradeFillRepository fills,
                                          ExchangePositionRepository positions) {
@@ -55,7 +64,8 @@ public class PositionReconciliationService {
             activeKeys.add(key(position.instId(), posSide));
             BigDecimal localSize = localExposure(localFills, activePendingOrderIds, position.instId(), posSide);
             boolean traceable = hasTraceableFill(localFills, activePendingOrderIds, position.instId(), posSide);
-            boolean managed = traceable && localSize.compareTo(exchangeSize) == 0;
+            boolean singleSymbolManaged = isManagedBySingleSymbolAgent(owner, position.instId(), posSide);
+            boolean managed = (traceable && localSize.compareTo(exchangeSize) == 0) || singleSymbolManaged;
             if (!managed) {
                 unmanaged++;
             }
@@ -68,7 +78,8 @@ public class PositionReconciliationService {
             row.setAveragePrice(position.avgPrice());
             row.setUnrealizedPnl(position.unrealizedPnl());
             row.setOwnership(managed ? "MANAGED" : "UNMANAGED");
-            row.setReason(managed ? pendingOrders == null ? "LOCAL_FILL_CHAIN_MATCHED" : "ACTIVE_LOCAL_FILL_CHAIN_MATCHED"
+            row.setReason(singleSymbolManaged ? "SINGLE_SYMBOL_AGENT_MANAGED"
+                    : managed ? pendingOrders == null ? "LOCAL_FILL_CHAIN_MATCHED" : "ACTIVE_LOCAL_FILL_CHAIN_MATCHED"
                     : traceable ? "EXCHANGE_LOCAL_SIZE_MISMATCH" : "NO_TRACEABLE_LOCAL_FILL_CHAIN");
             row.setUpdatedAt(Instant.now());
             positions.save(row);
@@ -84,6 +95,65 @@ public class PositionReconciliationService {
             }
         }
         return new Result(active, unmanaged, false, null);
+    }
+
+    private boolean isManagedBySingleSymbolAgent(String owner, String instId, String posSide) {
+        if (tradingAgents == null || instId == null) {
+            return false;
+        }
+        return tradingAgents.findByUserNameAndActiveSymbol(owner, instId.trim().toUpperCase())
+                .filter(a -> a.getMode() == TradingAgentMode.SINGLE_SYMBOL)
+                .filter(a -> a.getActivePositionSide() != null && !a.getActivePositionSide().isBlank())
+                .filter(a -> "net".equalsIgnoreCase(posSide)
+                        || a.getActivePositionSide().equalsIgnoreCase(posSide))
+                .isPresent();
+    }
+
+    /** A just-filled fixed-symbol entry may precede the general position sync. Bind only that row. */
+    @Transactional
+    public PositionSummary confirmSingleSymbolEntry(String owner, Long agentId, String orderId, String direction,
+                                         PositionSummary position) {
+        if (tradingAgents == null || owner == null || orderId == null
+                || !AuthUserContext.currentUsername().filter(owner::equals).isPresent()
+                || !"isolated".equalsIgnoreCase(position.marginMode())
+                || !PositionSideMatcher.matches(position.instId(),direction,null,position))
+            throw new IllegalStateException("Single-symbol position ownership unconfirmed");
+        tradingAgents.findByUserNameAndActiveSymbol(owner,position.instId())
+                .filter(a -> agentId.equals(a.getId()) && owner.equals(a.getUserName())
+                        && a.getMode() == TradingAgentMode.SINGLE_SYMBOL
+                        && a.getRunMode() == com.example.quant.agent.platform.TradingAgentRunMode.AUTO
+                        && direction.equalsIgnoreCase(a.getActivePositionSide())
+                        && orderId.equals(a.getActiveOrderId()))
+                .orElseThrow(() -> new IllegalStateException("Single-symbol owner entry binding changed"));
+        String side = normalizedSide(position.posSide());
+        var row = positions.findByUserNameAndInstIdAndPosSide(owner,position.instId(),side)
+                .orElseGet(ExchangePositionEntity::new);
+        if (row.getOwnership() != null && !Set.of("NOT_RECONCILED","CLOSED","MANAGED").contains(row.getOwnership()))
+            throw new IllegalStateException("Position has conflicting ownership");
+        row.setUserName(owner);
+        row.setInstId(position.instId());
+        row.setPosSide(side);
+        row.setSize(decimal(position.size()));
+        row.setAveragePrice(position.avgPrice());
+        row.setUnrealizedPnl(position.unrealizedPnl());
+        row.setOwnership("MANAGED");
+        row.setReason("VERIFIED_SINGLE_SYMBOL_ENTRY");
+        row.setUpdatedAt(Instant.now());
+        positions.saveAndFlush(row);
+        // The owner-scoped snapshot reads the flushed ownership in this transaction. Any change
+        // of side/size/cost, or another margin mode sharing the same ledger key, rolls it back.
+        var fresh = snapshots.verifiedPositions().stream()
+                .filter(p -> position.instId().equals(p.instId()) && side.equalsIgnoreCase(p.posSide())
+                        && decimal(p.size()).signum() != 0).toList();
+        if (fresh.size() != 1) throw new IllegalStateException("Position key changed during ownership confirmation");
+        var current = fresh.get(0);
+        if (!"MANAGED".equals(current.ownership()) || !position.mode().equals(current.mode())
+                || !"isolated".equalsIgnoreCase(current.marginMode()) || position.avgPrice() == null || current.avgPrice() == null
+                || current.avgPrice().compareTo(position.avgPrice()) != 0
+                || decimal(current.size()).compareTo(decimal(position.size())) != 0
+                || !PositionSideMatcher.matches(position.instId(),direction,null,current))
+            throw new IllegalStateException("Exchange position changed during ownership confirmation");
+        return current;
     }
 
     public long unmanagedCount() {

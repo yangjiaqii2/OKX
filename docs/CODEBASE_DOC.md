@@ -1,5 +1,41 @@
 # OKX 量化交易系统代码库说明
 
+### 2026-11-30 · 固定合约 AUTO 的三档止盈与阶梯止损
+
+- `ExitPolicyResolver` 合并系统、品种及 Agent 设置，优先读取绑定账户的合约费率。V73 保存 Agent 覆盖项。每个新开仓意图冻结策略和交易环境，已有仓位和旧待确认意图沿用原执行规则。
+- 固定合约 AUTO 将 3C 提供给 AI。模型止损不可用时依次回退至 ATR14 和配置的备用 R。提交前以最新报价换算，将止损向外取整至满足建议距离及成本底线的价格档位，冻结实际 R。
+- `SingleSymbolEntryRisk` 按净值和单笔可承受亏损计算张数上限，同时验证合约步长、交易成本、盘口可成交量、逐仓强平余量和该品种的未成交委托。`ExitLadder.targets`、`breakEven`、`split` 分别处理按实际成交价定档、整笔保本价、张数拆分。
+- `SingleSymbolLadderExecution` 通过标记价或已确认的成交推进阶段。`SingleSymbolExitOrders` 按订单身份回读，保存累计成交、止损修改和重试记录。遇到写入结果不确定时按原委托标识查询。确认空仓后先清理该笔交易的剩余委托，交易所结算回执到达后再记净收益。
+- V74 至 V76 保存策略快照、分档委托、逐笔成交与费用。V77 为固定合约手动平仓回执保存交易环境。`SingleSymbolExitAudit` 提供实际与理论净盈亏对比；无法归属的成交保留待核状态。
+- 升级前可使用 `scripts/research/export_exit_cost_report.py` 只读导出成本过滤清单。Agent 编辑器展示各参数来源和当前账户的预检报告。
+
+### 2026-11-30 - 开仓方向覆盖固定合约 Agent 的所有交易环境
+
+- 系统控制使用“开仓方向”。当前用户在 OKX 模拟盘、实盘和本地 PAPER 演练共用原先持久化的选择，未设置的用户默认跟随 AI。
+- 固定合约 Agent 每次新分析读取账户设置，处理原始模型方向和保护价，并检查最终方向是否符合 Agent 限制。重试已提交委托仍使用已保存的开仓意图。
+- 新接口为 `/api/quant/system/entry-direction`，旧接口继续兼容。
+
+### 2026-11-30 - OKX 合约候选扩至 20 个
+
+- 默认最多发布 20 个候选。Miren 每轮默认深度分析 24 个，继续沿用 6 个轮换名额和 75 秒整轮超时。
+- `OkxContractScanner.deliveryComparator` 先比较交付档位，再按 V2 排名分 × 95% + 原始流动性分 × 5% 比较同档候选。加权分相同时沿用既有 V2 比较规则。此权重用于共享候选榜，独立的 Agent 执行评分和风控继续使用各自的检查。
+- `ContractCandidateList` 使用响应式卡片显示扫描名次、成交额和流动性原始分，支持搜索、排序、K 线、持仓平仓和创建 Agent。
+
+### 2026-11-30 - 手动平仓后删除固定合约 Agent
+
+- `SingleSymbolManualClose` 在删除前核对同账户手动平仓单的交易所订单号、客户订单号、终态及成交量，并复核实时仓位、开仓流水和保护委托。已完全成交的手动单可以继续独立补记费用和盈亏。 V72 保存附带止损子单的已核实成交量。引擎结算时合计自有退出单的成交数量，检测到已空仓且有外部或无法归属的退出时，结算并暂停，不再连续开仓。
+- `OkxRestOrderGateway` 使用成交账单游标补齐同一订单的多页明细。`AutoTradeRecoveryTask` 将有未完结平仓记录的账户纳入定时对账，包括没有运行中 Agent 的账户。
+- 验证通过：`mvn -o -B -ntp test` 共 1,252 项，另以 `-Dtest=ManualCloseAgentDeletionTest` 验证数据库删除配置后保留交易和待补账平仓记录。测试环境 Flyway 已执行 V72。
+
+
+### 2026-11-30 - 模拟盘固定合约 Agent 的 AI 开仓方向
+
+- 登录用户在系统控制页保存个人跟随或反向模式。V71 为已有账户初始化 FOLLOW，旧交易的原始方向留空。
+- `DemoAiDirectionSettings` 按账户读取设置，`SingleSymbolAiAdvisor` 在 DEMO/AUTO 新信号上计算执行方向和保护价。`SingleSymbolRealtimeTradingEngine` 将冲突记入轨迹，待确认委托保留决策快照，成交后写入交易记录。
+- 页面位于 `frontend/src/pages/SystemControlPage.tsx`，记录展示位于 `frontend/src/pages/AgentsPage.tsx`。管理员平台操作仍要求管理员权限。
+- 验证通过：`mvn -o -B -ntp test` 共 1,248 项，`npm --prefix frontend run build` 完成类型检查和打包。Chrome 配合模拟接口验证了普通用户切换两档设置与刷新回显。 Miren 本地服务已通过健康检查，MySQL 的 V67 至 V71 均迁移成功，入口已提供新版前端资源。
+
+
 ### 2026-11-29 - 修复 DailyRiskService 连续亏损跨交易日永久死锁 Bug
 
 - **变更摘要**：

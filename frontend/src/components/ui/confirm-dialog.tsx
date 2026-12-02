@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import { Loader2 } from 'lucide-react';
 import { Button } from './button';
 import { Dialog, DialogContent } from './dialog';
 
@@ -7,6 +8,7 @@ export function ConfirmDialog({
   title,
   content,
   confirmLabel,
+  pendingLabel,
   cancelLabel,
   onConfirm,
   onClose,
@@ -17,6 +19,7 @@ export function ConfirmDialog({
   title: string;
   content: ReactNode;
   confirmLabel: string;
+  pendingLabel?: string;
   cancelLabel: string;
   onConfirm: () => void;
   onClose: () => void;
@@ -29,7 +32,10 @@ export function ConfirmDialog({
         <div className="text-[14px] leading-6 text-muted">{content}</div>
         <div className="mt-5 flex flex-wrap justify-end gap-2">
           <Button variant="ghost" onClick={onClose} disabled={pending}>{cancelLabel}</Button>
-          <Button variant={tone === 'danger' ? 'danger' : tone === 'warning' ? 'warning' : 'primary'} size="sm" onClick={onConfirm} disabled={pending}>{confirmLabel}</Button>
+          <Button variant={tone === 'danger' ? 'danger' : tone === 'warning' ? 'warning' : 'primary'} size="sm" onClick={onConfirm} disabled={pending}>
+            {pending ? <Loader2 size={14} className="mr-1.5 animate-spin" /> : null}
+            {pending ? (pendingLabel || `${confirmLabel}...`) : confirmLabel}
+          </Button>
         </div>
       </DialogContent>
     </Dialog>

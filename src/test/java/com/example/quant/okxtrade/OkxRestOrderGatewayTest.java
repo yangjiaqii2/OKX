@@ -44,6 +44,22 @@ class OkxRestOrderGatewayTest {
     }
 
     @Test
+    void isolatedAmendValidatesTheIsolatedPositionWhenCrossPositionIsListedFirst() {
+        OkxRestClient client = mock(OkxRestClient.class);
+        var cross = new PositionSummary("BTC-USDT-SWAP", "net", "-1", BigDecimal.TEN,
+                BigDecimal.ZERO, BigDecimal.ONE, BigDecimal.ONE, "cross", BigDecimal.TEN,
+                BigDecimal.ZERO, BigDecimal.TEN, BigDecimal.ONE, "OKX_DEMO", "UNMANAGED", "");
+        var isolated = new PositionSummary("BTC-USDT-SWAP", "net", "-3", BigDecimal.TEN,
+                BigDecimal.ZERO, BigDecimal.ONE, BigDecimal.ONE, "isolated", BigDecimal.TEN,
+                BigDecimal.ZERO, BigDecimal.TEN, BigDecimal.ONE, "OKX_DEMO", "MANAGED", "");
+        var gateway = gateway(client, new TradingReadinessService(), TradingMode.DEMO, List.of(cross, isolated));
+        var ctx = new TradingOperationContext(TradingOperationType.AMEND_PROTECTION,"alice","order","plan","short");
+        var amend = Map.of("instId","BTC-USDT-SWAP","posSide","net","tdMode","isolated","algoId","123","newSz","3");
+        AuthUserContext.runAs("alice",() -> gateway.amendAlgoOrder(amend,ctx));
+        verify(client).privatePost("/api/v5/trade/amend-algos", Map.of("instId","BTC-USDT-SWAP","algoId","123","newSz","3"));
+    }
+
+    @Test
     void fallsBackToHistoricalFillsWhenRecentWindowIsEmpty() {
         OkxRestClient client = mock(OkxRestClient.class);
         OkxRestOrderGateway gateway = new OkxRestOrderGateway(client);
@@ -65,6 +81,33 @@ class OkxRestOrderGatewayTest {
 
         verify(client).privateGet("/api/v5/trade/fills" + query);
         verify(client).privateGet("/api/v5/trade/fills-history" + query);
+    }
+
+    @Test
+    void reconcilesAllOrderFillsUsingBillCursorWithoutDoubleCountingAcrossPages() {
+        OkxRestClient client = mock(OkxRestClient.class);
+        var gateway = new OkxRestOrderGateway(client);
+        String path = "/api/v5/trade/fills?instType=SWAP&instId=INJ-USDT-SWAP&ordId=close9";
+        var first = JsonNodeFactory.instance.objectNode();
+        var rows = first.putArray("data");
+        for (int i = 0; i < 100; i++) {
+            rows.addObject().put("billId", "bill" + i).put("tradeId", "trade" + i)
+                    .put("instId", "INJ-USDT-SWAP").put("ordId", "close9").put("fillSz", i == 0 ? "13810" : "1");
+        }
+        var next = JsonNodeFactory.instance.objectNode();
+        var later = next.putArray("data");
+        later.add(rows.get(99));
+        later.addObject().put("billId", "earlier").put("tradeId", "other").put("instId", "INJ-USDT-SWAP")
+                .put("ordId", "close9").put("fillSz", "8996");
+        when(client.privateGet(path)).thenReturn(first);
+        when(client.privateGet(path + "&after=bill99")).thenReturn(next);
+        var fills = new OkxCurrentOrderService(gateway).fills("INJ-USDT-SWAP", "close9");
+        assertThat(fills).hasSize(101);
+        assertThat(fills.stream().map(OkxCurrentOrderService.Fill::fillSize)
+                .reduce(BigDecimal.ZERO, BigDecimal::add)).isEqualByComparingTo("22905");
+        when(client.privateGet(path + "&after=bill99")).thenReturn(first);
+        assertThatThrownBy(() -> new OkxCurrentOrderService(gateway).fills("INJ-USDT-SWAP", "close9"))
+                .hasMessageContaining("分页游标重复");
     }
 
     @Test

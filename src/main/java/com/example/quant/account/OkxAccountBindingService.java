@@ -62,12 +62,20 @@ public class OkxAccountBindingService {
                 .map(this::decodeAndMigrate);
     }
 
-    private OkxCredentials decodeAndMigrate(StoredOkxCredential value) {
-        OkxCredentials credentials = new OkxCredentials(
+    public Optional<OkxCredentials> readOnlyCredentials() {
+        return credentialStore.findActive(currentUsername()).map(this::decode);
+    }
+
+    private OkxCredentials decode(StoredOkxCredential value) {
+        return new OkxCredentials(
                 credentialCodec.decode(value.encodedApiKey()),
                 credentialCodec.decode(value.encodedSecret()),
                 credentialCodec.decode(value.encodedPassphrase())
         );
+    }
+
+    private OkxCredentials decodeAndMigrate(StoredOkxCredential value) {
+        OkxCredentials credentials = decode(value);
         if (!value.encodedApiKey().startsWith("v1:")
                 || !value.encodedSecret().startsWith("v1:")
                 || !value.encodedPassphrase().startsWith("v1:")) {

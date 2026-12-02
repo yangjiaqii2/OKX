@@ -15,6 +15,31 @@ import org.junit.jupiter.params.provider.CsvSource;
 class OkxCurrentOrderServiceTest {
 
     @Test
+    void deletionReadbackChecksLaterPagesAndRejectsUnverifiedAlgoResponse() {
+        var mapper = new ObjectMapper();
+        String symbol = "BTC-USDT-SWAP";
+        var opposite = mapper.createObjectNode().put("code", "0");
+        var page = opposite.putArray("data");
+        for (int i = 0; i < 100; i++) page.addObject().put("instId", symbol).put("ordId", i).put("posSide", "short");
+        var second = mapper.createObjectNode().put("code", "0");
+        second.putArray("data").addObject().put("instId", symbol).put("posSide", "net");
+        var gateway = org.mockito.Mockito.mock(OkxOrderGateway.class);
+        org.mockito.Mockito.when(gateway.currentOrders(org.mockito.ArgumentMatchers.anyMap())).thenAnswer(call -> {
+            Map<String,String> query = call.getArgument(0);
+            return query.containsKey("after") ? second : opposite;
+        });
+        var service = new OkxCurrentOrderService(gateway);
+        assertThat(service.hasPendingFixedOrder(symbol, "long", 7L, true, java.util.Set.of())).isTrue();
+        second.putArray("data");
+        org.mockito.Mockito.when(gateway.currentAlgoOrders(org.mockito.ArgumentMatchers.anyMap())).thenAnswer(call -> {
+            Map<String,String> query = call.getArgument(0);
+            return query.get("ordType").equals("conditional") ? second : mapper.createObjectNode().put("code", "500");
+        });
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> service.hasPendingFixedOrder(symbol, "long", 7L, true, java.util.Set.of()))
+                .isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
     void mapsCurrentNormalOrdersToVisibleFields() {
         OkxCurrentOrderService service = new OkxCurrentOrderService(new CurrentOrderGateway());
 

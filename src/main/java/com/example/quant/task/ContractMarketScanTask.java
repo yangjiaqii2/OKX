@@ -47,6 +47,12 @@ public class ContractMarketScanTask {
     private ShadowSelectionService shadowSelectionService;
     private TradingProperties tradingProperties;
     private com.example.quant.agent.platform.TradingAgentOrchestrator agentOrchestrator;
+    private com.example.quant.observability.QuantObservabilityService observabilityService;
+
+    @Autowired(required = false)
+    void configureObservabilityService(com.example.quant.observability.QuantObservabilityService observabilityService) {
+        this.observabilityService = observabilityService;
+    }
     private final AtomicBoolean scanRunning = new AtomicBoolean(false);
     private volatile String runningScanId;
     private volatile Instant runningScanStartedAt;
@@ -205,6 +211,19 @@ public class ContractMarketScanTask {
                 }
             }
             completeDecisions(decisionBatch.claims(), autoTrade, Instant.now());
+            if (observabilityService != null) {
+                int riskPassed = (autoTrade != null && ("EXECUTED".equalsIgnoreCase(autoTrade.status())
+                        || "SUBMITTED".equalsIgnoreCase(autoTrade.status())
+                        || "FILLED".equalsIgnoreCase(autoTrade.status()))) ? 1 : 0;
+                Map<String, Integer> riskRejects = new java.util.LinkedHashMap<>();
+                if (autoTrade != null && riskPassed == 0 && autoTrade.message() != null && !autoTrade.message().isBlank()) {
+                    String reason = autoTrade.message().trim();
+                    int sep = reason.indexOf(':');
+                    String code = sep > 0 ? reason.substring(0, sep).trim() : reason;
+                    riskRejects.put("risk:" + (code.length() > 56 ? code.substring(0, 56) : code), 1);
+                }
+                observabilityService.recordRiskFunnelOutcome(scanId, riskPassed, riskRejects);
+            }
             if (agentOrchestrator != null) {
                 try {
                     int dispatchedAgents = agentOrchestrator.dispatchScan(scanId, candidates, scanResult.v2Scores());

@@ -18,6 +18,25 @@ public class TradingAgentEntity {
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
 
+    @jakarta.persistence.Version
+    @Column(name = "revision", nullable = false)
+    private long revision;
+
+    long getRevision() { return revision; }
+    void setRevision(long revision) { this.revision = revision; }
+
+    @Column(name = "archived_at")
+    private Instant archivedAt;
+
+    @Column(name = "archived_exchange_mode", length = 16)
+    private String archivedExchangeMode;
+
+    String getArchivedExchangeMode() { return archivedExchangeMode; }
+    void setArchivedExchangeMode(String mode) { archivedExchangeMode = mode; }
+
+    public Instant getArchivedAt() { return archivedAt; }
+    void setArchivedAt(Instant at) { archivedAt = at; }
+
     @Column(name = "user_name", nullable = false, length = 128)
     private String userName;
 
@@ -41,6 +60,12 @@ public class TradingAgentEntity {
     @Column(name = "allocated_budget_usdt", nullable = false, precision = 18, scale = 4)
     private BigDecimal allocatedBudgetUsdt = new BigDecimal("100");
 
+    @Column(name = "cumulative_realized_pnl_usdt", nullable = false, precision = 18, scale = 4)
+    private BigDecimal cumulativeRealizedPnlUsdt = BigDecimal.ZERO;
+
+    @Column(name = "cumulative_fee_usdt", nullable = false, precision = 18, scale = 4)
+    private BigDecimal cumulativeFeeUsdt = BigDecimal.ZERO;
+
     @Column(name = "max_open_positions", nullable = false)
     private int maxOpenPositions = 2;
 
@@ -63,6 +88,13 @@ public class TradingAgentEntity {
     @Column(name = "direction_preference", nullable = false, length = 16)
     private TradingAgentDirection directionPreference = TradingAgentDirection.BOTH;
 
+    @Enumerated(EnumType.STRING)
+    @Column(name = "entry_direction", nullable = false, length = 8)
+    private AgentEntryDirection entryDirection = AgentEntryDirection.FOLLOW;
+
+    public AgentEntryDirection getEntryDirection() { return entryDirection; }
+    public void setEntryDirection(AgentEntryDirection value) { entryDirection = value; }
+
     @Column(name = "symbol_whitelist", nullable = false, length = 512)
     private String symbolWhitelist = "";
 
@@ -78,6 +110,61 @@ public class TradingAgentEntity {
     @Column(name = "eval_interval_minutes", nullable = false)
     private int evalIntervalMinutes = 5;
 
+    @Enumerated(EnumType.STRING)
+    @Column(name = "mode", nullable = false, length = 32)
+    private TradingAgentMode mode = TradingAgentMode.MULTI_SYMBOL;
+
+    @Column(name = "symbol", length = 64)
+    private String symbol;
+
+    @Column(name = "active_symbol", length = 64)
+    private String activeSymbol;
+
+    @Column(name = "bound_at")
+    private Instant boundAt;
+
+    @Column(name = "bind_expires_at")
+    private Instant bindExpiresAt;
+
+    @Column(name = "bind_source", length = 32)
+    private String bindSource;
+
+    @Column(name = "bind_snapshot_id")
+    private Long bindSnapshotId;
+
+    @Column(name = "bind_snapshot_rank")
+    private Integer bindSnapshotRank;
+
+    @Column(name = "exit_policy_overrides", columnDefinition = "TEXT")
+    private String exitPolicyOverrides;
+
+    public String getExitPolicyOverrides() { return exitPolicyOverrides; }
+    public void setExitPolicyOverrides(String value) { exitPolicyOverrides = value; }
+
+    @Column(name = "tp_pct", precision = 8, scale = 4)
+    private BigDecimal tpPct;
+
+    @Column(name = "tp_atr_mult", precision = 8, scale = 4)
+    private BigDecimal tpAtrMult;
+
+    @Column(name = "sl_pct", precision = 8, scale = 4)
+    private BigDecimal slPct;
+
+    @Column(name = "sl_atr_mult", precision = 8, scale = 4)
+    private BigDecimal slAtrMult;
+
+    @Column(name = "max_hold_minutes")
+    private Integer maxHoldMinutes;
+
+    @Column(name = "cooldown_seconds", nullable = false)
+    private int cooldownSeconds = 60;
+
+    @Column(name = "signal_ttl_seconds", nullable = false)
+    private int signalTtlSeconds = 5;
+
+    @Column(name = "exit_only", nullable = false)
+    private boolean exitOnly = false;
+
     @Column(name = "version_no", nullable = false)
     private int versionNo = 1;
 
@@ -92,6 +179,33 @@ public class TradingAgentEntity {
 
     @Column(name = "last_run_at")
     private Instant lastRunAt;
+
+    @Column(name = "started_at")
+    private Instant startedAt;
+
+    @Column(name = "next_trade_at")
+    private Instant nextTradeAt;
+
+    @Column(name = "pending_entry_json", length = 2000)
+    private String pendingEntryJson;
+
+    public String getPendingEntryJson() { return pendingEntryJson; }
+    public void setPendingEntryJson(String value) { this.pendingEntryJson = value; }
+
+    @Column(name = "active_order_id", length = 64)
+    private String activeOrderId;
+
+    @Column(name = "active_position_side", length = 16)
+    private String activePositionSide;
+
+    @Column(name = "active_entry_price", precision = 20, scale = 8)
+    private BigDecimal activeEntryPrice;
+
+    @Column(name = "active_contract_size", precision = 20, scale = 8)
+    private BigDecimal activeContractSize;
+
+    @Column(name = "active_margin_usdt", precision = 18, scale = 4)
+    private BigDecimal activeMarginUsdt;
 
     @Column(name = "created_at", nullable = false)
     private Instant createdAt;
@@ -153,4 +267,95 @@ public class TradingAgentEntity {
     public void setCreatedAt(Instant createdAt) { this.createdAt = createdAt; }
     public Instant getUpdatedAt() { return updatedAt; }
     public void setUpdatedAt(Instant updatedAt) { this.updatedAt = updatedAt; }
+    public TradingAgentMode getMode() { return mode == null ? TradingAgentMode.MULTI_SYMBOL : mode; }
+    public void setMode(TradingAgentMode mode) { this.mode = mode == null ? TradingAgentMode.MULTI_SYMBOL : mode; }
+    public String getSymbol() { return symbol; }
+    public void setSymbol(String symbol) { this.symbol = symbol; }
+    public String getActiveSymbol() { return activeSymbol; }
+    public void setActiveSymbol(String activeSymbol) { this.activeSymbol = activeSymbol; }
+    public Instant getBoundAt() { return boundAt; }
+    public void setBoundAt(Instant boundAt) { this.boundAt = boundAt; }
+    public Instant getBindExpiresAt() { return bindExpiresAt; }
+    public void setBindExpiresAt(Instant bindExpiresAt) { this.bindExpiresAt = bindExpiresAt; }
+    public String getBindSource() { return bindSource; }
+    public void setBindSource(String bindSource) { this.bindSource = bindSource; }
+    public Long getBindSnapshotId() { return bindSnapshotId; }
+    public void setBindSnapshotId(Long bindSnapshotId) { this.bindSnapshotId = bindSnapshotId; }
+    public Integer getBindSnapshotRank() { return bindSnapshotRank; }
+    public void setBindSnapshotRank(Integer bindSnapshotRank) { this.bindSnapshotRank = bindSnapshotRank; }
+    public BigDecimal getTpPct() { return tpPct; }
+    public void setTpPct(BigDecimal tpPct) { this.tpPct = tpPct; }
+    public BigDecimal getTpAtrMult() { return tpAtrMult; }
+    public void setTpAtrMult(BigDecimal tpAtrMult) { this.tpAtrMult = tpAtrMult; }
+    public BigDecimal getSlPct() { return slPct; }
+    public void setSlPct(BigDecimal slPct) { this.slPct = slPct; }
+    public BigDecimal getSlAtrMult() { return slAtrMult; }
+    public void setSlAtrMult(BigDecimal slAtrMult) { this.slAtrMult = slAtrMult; }
+    public Integer getMaxHoldMinutes() { return maxHoldMinutes; }
+    public void setMaxHoldMinutes(Integer maxHoldMinutes) { this.maxHoldMinutes = maxHoldMinutes; }
+    public int getCooldownSeconds() { return cooldownSeconds; }
+    public void setCooldownSeconds(int cooldownSeconds) { this.cooldownSeconds = cooldownSeconds; }
+    public int getSignalTtlSeconds() { return signalTtlSeconds; }
+    public void setSignalTtlSeconds(int signalTtlSeconds) { this.signalTtlSeconds = signalTtlSeconds; }
+    public boolean isExitOnly() { return exitOnly; }
+    public void setExitOnly(boolean exitOnly) { this.exitOnly = exitOnly; }
+
+    public BigDecimal getCumulativeRealizedPnlUsdt() {
+        return cumulativeRealizedPnlUsdt == null ? BigDecimal.ZERO : cumulativeRealizedPnlUsdt;
+    }
+
+    public void setCumulativeRealizedPnlUsdt(BigDecimal cumulativeRealizedPnlUsdt) {
+        this.cumulativeRealizedPnlUsdt = cumulativeRealizedPnlUsdt == null ? BigDecimal.ZERO : cumulativeRealizedPnlUsdt;
+    }
+
+    public BigDecimal getCumulativeFeeUsdt() {
+        return cumulativeFeeUsdt == null ? BigDecimal.ZERO : cumulativeFeeUsdt;
+    }
+
+    public void setCumulativeFeeUsdt(BigDecimal cumulativeFeeUsdt) {
+        this.cumulativeFeeUsdt = cumulativeFeeUsdt == null ? BigDecimal.ZERO : cumulativeFeeUsdt;
+    }
+
+    public Instant getStartedAt() { return startedAt; }
+    public void setStartedAt(Instant startedAt) { this.startedAt = startedAt; }
+    public Instant getNextTradeAt() { return nextTradeAt; }
+    public void setNextTradeAt(Instant nextTradeAt) { this.nextTradeAt = nextTradeAt; }
+    public String getActiveOrderId() { return activeOrderId; }
+    public void setActiveOrderId(String activeOrderId) { this.activeOrderId = activeOrderId; }
+    public String getActivePositionSide() { return activePositionSide; }
+    public void setActivePositionSide(String activePositionSide) { this.activePositionSide = activePositionSide; }
+    public BigDecimal getActiveEntryPrice() { return activeEntryPrice; }
+    public void setActiveEntryPrice(BigDecimal activeEntryPrice) { this.activeEntryPrice = activeEntryPrice; }
+    public BigDecimal getActiveContractSize() { return activeContractSize; }
+    public void setActiveContractSize(BigDecimal activeContractSize) { this.activeContractSize = activeContractSize; }
+    public BigDecimal getActiveMarginUsdt() { return activeMarginUsdt; }
+    public void setActiveMarginUsdt(BigDecimal activeMarginUsdt) { this.activeMarginUsdt = activeMarginUsdt; }
+
+    /**
+     * 当前剩余净值 = 固定初始保证金 + 累计已实现盈亏。
+     */
+    public BigDecimal currentEquityUsdt() {
+        BigDecimal base = allocatedBudgetUsdt == null ? BigDecimal.ZERO : allocatedBudgetUsdt;
+        return base.add(getCumulativeRealizedPnlUsdt());
+    }
+
+    /**
+     * 下一次开仓保证金 = min(固定初始保证金, 当前剩余净值)；净值 <= 0 时返回 0（应自动暂停）。
+     */
+    public BigDecimal nextOrderMarginUsdt() {
+        BigDecimal equity = currentEquityUsdt();
+        if (equity.signum() <= 0) {
+            return BigDecimal.ZERO;
+        }
+        BigDecimal base = allocatedBudgetUsdt == null ? BigDecimal.ZERO : allocatedBudgetUsdt;
+        return equity.min(base);
+    }
+
+    public void clearActivePosition() {
+        this.activeOrderId = null;
+        this.activePositionSide = null;
+        this.activeEntryPrice = null;
+        this.activeContractSize = null;
+        this.activeMarginUsdt = null;
+    }
 }

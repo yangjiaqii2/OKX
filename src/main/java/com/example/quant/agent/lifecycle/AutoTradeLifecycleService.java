@@ -19,6 +19,8 @@ import com.example.quant.agent.exit.ExitLegLedgerService;
 import com.example.quant.agent.exit.PositionExitService;
 import com.example.quant.agent.execution.TradeOrderEntity;
 import com.example.quant.agent.execution.TradeOrderRepository;
+import com.example.quant.agent.platform.SingleSymbolTradeRecordEntity;
+import com.example.quant.agent.platform.SingleSymbolTradeRecordRepository;
 import com.example.quant.auth.AuthUserContext;
 import com.example.quant.ledger.TradeFillEntity;
 import com.example.quant.ledger.TradeFillRepository;
@@ -73,6 +75,12 @@ public class AutoTradeLifecycleService {
     private final ClosePositionRecordRepository closePositionRecordRepository;
     private final TradeOrderRepository tradeOrderRepository;
     private final TradeFillRepository tradeFillRepository;
+    private SingleSymbolTradeRecordRepository singleSymbolTradeRecordRepository;
+
+    @Autowired(required = false)
+    void configureSingleSymbolTradeRecords(SingleSymbolTradeRecordRepository repo) {
+        this.singleSymbolTradeRecordRepository = repo;
+    }
     private final TradeEventService tradeEventService;
     private CanonicalPlanCompiler canonicalPlanCompiler = new CanonicalPlanCompiler();
     private PositionCloseService positionCloseService;
@@ -549,7 +557,7 @@ public class AutoTradeLifecycleService {
         PositionSyncResult positionSync = positions();
         List<PositionSummary> positions = positionSync.positions();
         Instant now = Instant.now();
-        return pendingOrderService.allOrders().stream()
+        List<AutoTradeLifecycleSnapshot> list = new ArrayList<>(pendingOrderService.allOrders().stream()
                 .filter(order -> order.budgetReservationId() != null || order.clientOrderId() != null)
                 .map(order -> {
                     PositionSummary position = positionSync.available() ? matchingPosition(order, positions) : null;
@@ -589,7 +597,60 @@ public class AutoTradeLifecycleService {
                             manualAttentionRequired(order, protectionFacts, closeFact)
                     );
                 })
-                .toList();
+                .toList());
+
+        if (singleSymbolTradeRecordRepository != null) {
+            String owner = AuthUserContext.currentUsername().orElse(OkxCredentialStore.SYSTEM_USER);
+            List<SingleSymbolTradeRecordEntity> ssTrades = singleSymbolTradeRecordRepository
+                    .findByUserNameOrderByOpenedAtDesc(owner, org.springframework.data.domain.PageRequest.of(0, 50));
+            for (SingleSymbolTradeRecordEntity rec : ssTrades) {
+                String posSide = "SHORT".equalsIgnoreCase(rec.getDirection()) ? "short" : "long";
+                boolean isOpen = "OPEN".equalsIgnoreCase(rec.getStatus());
+                PositionSummary livePos = isOpen && positionSync.available()
+                        ? positions.stream()
+                        .filter(p -> rec.getSymbol().equalsIgnoreCase(p.instId())
+                                && ("net".equalsIgnoreCase(p.posSide()) || posSide.equalsIgnoreCase(p.posSide())))
+                        .findFirst().orElse(null)
+                        : null;
+                BigDecimal avgPx = livePos != null && livePos.avgPrice() != null ? livePos.avgPrice() : rec.getEntryPrice();
+                BigDecimal pnl = livePos != null && livePos.unrealizedPnl() != null
+                        ? livePos.unrealizedPnl()
+                        : (rec.getRealizedPnlUsdt() != null ? rec.getRealizedPnlUsdt() : BigDecimal.ZERO);
+                BigDecimal pnlPctVal = livePos != null ? pnlPct(livePos)
+                        : (rec.getMarginUsdt() != null && rec.getMarginUsdt().signum() > 0 && rec.getRealizedPnlUsdt() != null
+                        ? rec.getRealizedPnlUsdt().divide(rec.getMarginUsdt(), 4, RoundingMode.HALF_UP).multiply(BigDecimal.valueOf(100))
+                        : BigDecimal.ZERO);
+                Instant endTs = isOpen ? now : (rec.getClosedAt() != null ? rec.getClosedAt() : now);
+                Duration age = rec.getOpenedAt() == null ? Duration.ZERO : Duration.between(rec.getOpenedAt(), endTs);
+                String statusStr = isOpen ? "ACTIVE" : "CLOSED";
+                String nextAct = isOpen ? "WAIT_TP_SL_TRIGGER" : "COMPLETED";
+                list.add(new AutoTradeLifecycleSnapshot(
+                        rec.getSymbol(),
+                        posSide,
+                        rec.getOpenedAt(),
+                        age,
+                        rec.getEntryPrice(),
+                        avgPx,
+                        pnl,
+                        pnlPctVal,
+                        rec.getMarginUsdt(),
+                        statusStr,
+                        "TP/SL ATTACHED",
+                        statusStr,
+                        nextAct,
+                        Duration.ZERO,
+                        Duration.ZERO,
+                        null,
+                        List.of(),
+                        positionFact(positionSync, livePos),
+                        null,
+                        null,
+                        List.of(),
+                        false
+                ));
+            }
+        }
+        return list;
     }
 
     /** Actual holding age starts at the first recorded entry fill, while entry timeout remains submit-based. */

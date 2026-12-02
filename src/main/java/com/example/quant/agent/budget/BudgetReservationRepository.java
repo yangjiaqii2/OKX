@@ -17,4 +17,6 @@ public interface BudgetReservationRepository extends JpaRepository<BudgetReserva
     List<BudgetReservationEntity> findByStatusIn(Collection<String> statuses);
 
     List<BudgetReservationEntity> findByUserNameAndStatusIn(String userName, Collection<String> statuses);
+
+    List<BudgetReservationEntity> findByUserNameAndAgentIdAndStatusIn(String userName, Long agentId, Collection<String> statuses);
 }

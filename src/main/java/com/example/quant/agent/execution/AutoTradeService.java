@@ -209,7 +209,10 @@ public class AutoTradeService {
                         candidateCount, topCandidate(safeCandidates, safeV2Scores).orElse(null));
             }
         }
-        String scanId = UUID.randomUUID().toString();
+        String mdcScanId = org.slf4j.MDC.get("coverageScanId");
+        String scanId = (mdcScanId != null && !mdcScanId.isBlank())
+                ? mdcScanId
+                : UUID.randomUUID().toString();
         try {
             AutoTradeRiskMode riskMode = systemControlService.autoTradeRiskMode();
             boolean noRiskMode = riskMode != null && riskMode.noRisk();

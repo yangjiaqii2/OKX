@@ -102,8 +102,8 @@ public class UniverseHardFilter {
                 break;
             }
         }
-        funnel.recordAccepted();
-        funnel.recordRejected();
+        funnel.recordAccepted(current.size());
+        funnel.recordRejected(rejected.size());
         return new FilterOutcome(current, rejected, funnel);
     }
 

@@ -48,6 +48,8 @@ public class AutoTradeRecoveryTask {
     private final SystemControlService systemControlService;
     private final TradeEventService tradeEventService;
     private com.example.quant.agent.platform.TradingAgentRepository tradingAgentRepository;
+    private com.example.quant.account.ExchangePositionRepository exchangePositionRepository;
+    private com.example.quant.order.PendingOrderRepository pendingOrderRepository;
 
     public AutoTradeRecoveryTask(PendingOrderService pendingOrderService, AutoTradeBudgetService budgetService,
                                  AgentProperties agentProperties) {
@@ -116,6 +118,15 @@ public class AutoTradeRecoveryTask {
         this.tradingAgentRepository = tradingAgentRepository;
     }
 
+    @Autowired(required = false)
+    void configureRecoveryOwnerRepositories(
+            com.example.quant.account.ExchangePositionRepository exchangePositionRepository,
+            com.example.quant.order.PendingOrderRepository pendingOrderRepository
+    ) {
+        this.exchangePositionRepository = exchangePositionRepository;
+        this.pendingOrderRepository = pendingOrderRepository;
+    }
+
     @Scheduled(
             fixedRateString = "${quant.agent.recovery.interval-seconds:30}",
             initialDelayString = "${quant.agent.recovery.interval-seconds:30}",
@@ -126,18 +137,53 @@ public class AutoTradeRecoveryTask {
         recoverActiveAgentOwners();
     }
 
+    private static final Set<String> ACTIVE_LIFECYCLE_ORDER_STATUSES = Set.of(
+            OrderStatus.BUDGET_RESERVED.name(),
+            OrderStatus.CONFIRMING.name(),
+            OrderStatus.SUBMITTING.name(),
+            OrderStatus.UNKNOWN_SUBMIT_STATUS.name(),
+            OrderStatus.SUBMITTED.name(),
+            OrderStatus.PROTECTION_SUBMITTED.name(),
+            OrderStatus.ACTIVE.name(),
+            OrderStatus.ACTIVE_WITH_TP_WARNING.name(),
+            OrderStatus.SIDEWAYS_TIMEOUT_TP_ADJUSTED.name()
+    );
+
     void recoverActiveAgentOwners() {
-        if (tradingAgentRepository == null || !agentProperties.recovery().enabled()) {
+        if (!agentProperties.recovery().enabled()) {
             return;
         }
         String primaryOwner = systemControlService == null ? "" : systemControlService.autoTradeOwnerUsername();
-        tradingAgentRepository.findByStatusOrderByUpdatedAtAsc(com.example.quant.agent.platform.TradingAgentStatus.RUNNING)
-                .stream()
-                .filter(agent -> agent.getRunMode() != com.example.quant.agent.platform.TradingAgentRunMode.PAPER)
-                .map(com.example.quant.agent.platform.TradingAgentEntity::getUserName)
-                .filter(AutoTradeRecoveryTask::hasText)
+        java.util.LinkedHashSet<String> ownersToRecover = new java.util.LinkedHashSet<>();
+        if (tradingAgentRepository != null) {
+            tradingAgentRepository.findByStatusOrderByUpdatedAtAsc(com.example.quant.agent.platform.TradingAgentStatus.RUNNING)
+                    .stream()
+                    .filter(agent -> agent.getRunMode() != com.example.quant.agent.platform.TradingAgentRunMode.PAPER)
+                    .map(com.example.quant.agent.platform.TradingAgentEntity::getUserName)
+                    .filter(AutoTradeRecoveryTask::hasText)
+                    .forEach(ownersToRecover::add);
+        }
+        // 即使所有 Agent 已暂停或删除，只要账户仍有未平持仓或未完结订单，仍必须继续执行生命周期保护与超时平仓
+        if (exchangePositionRepository != null) {
+            exchangePositionRepository.findByOwnershipNot("CLOSED").stream()
+                    .filter(pos -> pos.getSize() != null && pos.getSize().signum() > 0)
+                    .map(com.example.quant.account.ExchangePositionEntity::getUserName)
+                    .filter(AutoTradeRecoveryTask::hasText)
+                    .forEach(ownersToRecover::add);
+        }
+        if (pendingOrderRepository != null) {
+            pendingOrderRepository.findByStatusIn(ACTIVE_LIFECYCLE_ORDER_STATUSES).stream()
+                    .map(com.example.quant.order.PendingOrderEntity::getUserName)
+                    .filter(AutoTradeRecoveryTask::hasText)
+                    .forEach(ownersToRecover::add);
+        }
+        if (closePositionRecoveryService != null) {
+            closePositionRecoveryService.ownersWithUnresolvedCloses().stream()
+                    .filter(AutoTradeRecoveryTask::hasText)
+                    .forEach(ownersToRecover::add);
+        }
+        ownersToRecover.stream()
                 .filter(user -> !user.equals(primaryOwner))
-                .distinct()
                 .forEach(user -> {
                     try {
                         runOnceForOwner(user);

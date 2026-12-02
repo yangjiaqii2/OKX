@@ -6,6 +6,8 @@ import java.util.function.Supplier;
 public final class AuthUserContext {
     private static final ThreadLocal<String> CURRENT_USERNAME = new ThreadLocal<>();
 
+    private static final ThreadLocal<String> REQUIRED_OKX_OWNER = new ThreadLocal<>();
+
     private AuthUserContext() {
     }
 
@@ -31,6 +33,28 @@ public final class AuthUserContext {
             runnable.run();
             return null;
         });
+    }
+
+    /** Fixed-symbol private REST calls must resolve a fresh binding for this owner on every request. */
+    public static <T> T withBoundOkxAccount(String username, Supplier<T> supplier) {
+        if (username == null || username.isBlank()) throw new IllegalArgumentException("OKX account owner is required");
+        String owner = username.trim();
+        String previous = REQUIRED_OKX_OWNER.get();
+        if (previous != null && !previous.equals(owner)) throw new IllegalStateException("OKX account owner changed");
+        REQUIRED_OKX_OWNER.set(owner);
+        try {
+            return callAs(owner, supplier);
+        } finally {
+            if (previous == null) REQUIRED_OKX_OWNER.remove();
+            else REQUIRED_OKX_OWNER.set(previous);
+        }
+    }
+
+    public static boolean requiresBoundOkxAccount() {
+        String owner = REQUIRED_OKX_OWNER.get();
+        if (owner == null) return false;
+        if (!owner.equals(CURRENT_USERNAME.get())) throw new IllegalStateException("OKX account owner changed");
+        return true;
     }
 
     public static <T> T callAs(String username, Supplier<T> supplier) {

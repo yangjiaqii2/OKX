@@ -76,7 +76,7 @@ quant:
     mode: MANUAL_CONFIRM
     scan-interval-seconds: 300
     risk-block-scan-interval-seconds: 1800
-    top-candidate-limit: 10
+    top-candidate-limit: 20
     ai-selection:
       enabled: ${QUANT_AGENT_AI_SELECTION_ENABLED:true}
       candidate-limit: ${QUANT_AGENT_AI_SELECTION_CANDIDATE_LIMIT:12}
@@ -89,7 +89,7 @@ quant:
       outcome-reconciliation-stuck-threshold-ms: ${QUANT_AGENT_EVALUATION_OUTCOME_STUCK_THRESHOLD_MS:21600000}
     # V2: Universe Hard Filter + Provider TTL 配置
     selection:
-      deep-analysis-limit: ${QUANT_AGENT_DEEP_ANALYSIS_LIMIT:}
+      deep-analysis-limit: ${QUANT_AGENT_DEEP_ANALYSIS_LIMIT:0}
       deep-analysis-concurrency: ${QUANT_AGENT_DEEP_ANALYSIS_CONCURRENCY:3}
       # deep-analysis-limit 中划给轮换覆盖的名额（不新增分析量，只改变分配）。设 0 = 纯成交额截断。
       deep-analysis-rotation-quota: ${QUANT_AGENT_DEEP_ANALYSIS_ROTATION_QUOTA:20}
@@ -111,10 +111,6 @@ quant:
         ath-breakout-fresh-ttl-seconds: ${QUANT_PROVIDER_ATH_BREAKOUT_FRESH_TTL:600}
         ath-breakout-stale-ttl-seconds: ${QUANT_PROVIDER_ATH_BREAKOUT_STALE_TTL:3600}
         ath-breakout-max-pages: ${QUANT_PROVIDER_ATH_BREAKOUT_MAX_PAGES:50}
-      breakout:
-        at-ath-pct: ${QUANT_SELECTION_BREAKOUT_AT_ATH_PCT:-2}
-        near-ath-pct: ${QUANT_SELECTION_BREAKOUT_NEAR_ATH_PCT:-10}
-        mid-range-pct: ${QUANT_SELECTION_BREAKOUT_MID_RANGE_PCT:-40}
         # Phase C/D: CoinGecko real market cap provider
         coingecko:
           enabled: ${QUANT_PROVIDER_COINGECKO_ENABLED:true}
@@ -130,6 +126,10 @@ quant:
           funding-fresh-ttl-seconds: ${QUANT_PROVIDER_FUNDING_FRESH_TTL:300}
           funding-stale-ttl-seconds: ${QUANT_PROVIDER_FUNDING_STALE_TTL:3600}
           extreme-funding-rate: ${QUANT_PROVIDER_EXTREME_FUNDING_RATE:0.0030}
+      breakout:
+        at-ath-pct: ${QUANT_SELECTION_BREAKOUT_AT_ATH_PCT:-2}
+        near-ath-pct: ${QUANT_SELECTION_BREAKOUT_NEAR_ATH_PCT:-10}
+        mid-range-pct: ${QUANT_SELECTION_BREAKOUT_MID_RANGE_PCT:-40}
     auto-trade:
       enabled: ${QUANT_AGENT_AUTO_TRADE_ENABLED:true}
       min-score: ${QUANT_AGENT_AUTO_TRADE_MIN_SCORE:60}
@@ -333,6 +333,60 @@ quant:
       # Reserved capability only. The cancellation path is not implemented yet:
       # removing TP protection needs demo evidence before it is enabled.
       trailing-cancel-remaining-tp: false
+  single-symbol:
+    # Percent points. Agent overrides take precedence over the matching instrument, then defaults.
+    exit-defaults:
+      r-pct: "0.40"
+      tp1-r: "1"
+      tp2-r: "2"
+      tp3-r: "3"
+      tp1-pct: "30"
+      tp2-pct: "30"
+      fee-pct: "0.05"
+      slip-pct: "0.05"
+      liquidation-buffer-pct: "0.10"
+      single-tp-level: "3"
+      post-only-max-retries: "2"
+      post-only-max-deviation-pct: "0.05"
+      tp1-type: POST_ONLY
+      tp2-type: POST_ONLY
+      tp3-type: MARK_MARKET
+      stop-type: MARK_MARKET
+    exit-symbols:
+      "[BTC-USDT-SWAP]":
+        slip-pct: "0.01"
+    enabled: ${QUANT_SINGLE_SYMBOL_ENABLED:false}
+    allowed-trading-mode: ${QUANT_SINGLE_SYMBOL_ALLOWED_MODE:DEMO}
+    max-active-agents: ${QUANT_SINGLE_SYMBOL_MAX_ACTIVE_AGENTS:10}
+    bind-default-ttl-minutes: ${QUANT_SINGLE_SYMBOL_BIND_TTL_MINUTES:180}
+    bind-liquidity-check:
+      min-24h-volume-usdt: 2000000
+      max-spread-bps: 8
+      min-depth-usdt: 5000
+    auto-unbind:
+      no-signal-hours: 3
+      on-daily-loss-limit: true
+      on-symbol-dropped-from-recommendation: false
+  realtime:
+    ws:
+      enabled: ${QUANT_REALTIME_WS_ENABLED:false}
+      public-url: ${OKX_REALTIME_WS_PUBLIC_URL:wss://ws.okx.com/ws/v5/public}
+      demo-public-url: ${OKX_REALTIME_WS_DEMO_PUBLIC_URL:wss://wspap.okx.com/ws/v5/public}
+      business-url: ${OKX_REALTIME_WS_BUSINESS_URL:wss://ws.okx.com/ws/v5/business}
+      demo-business-url: ${OKX_REALTIME_WS_DEMO_BUSINESS_URL:wss://wspap.okx.com/ws/v5/business}
+      reconnect-backoff-ms: [500, 1000, 2000, 5000]
+      heartbeat-interval-seconds: 15
+      heartbeat-timeout-seconds: 30
+    signal-ttl-seconds: 5
+    max-price-drift-atr-mult: 0.50
+  risk:
+    account-max-gross-exposure-usdt: ${QUANT_RISK_ACCOUNT_MAX_GROSS_EXPOSURE_USDT:5000}
+    max-same-direction-positions: ${QUANT_RISK_MAX_SAME_DIRECTION_POSITIONS:3}
+    max-majors-group-positions: ${QUANT_RISK_MAX_MAJORS_GROUP_POSITIONS:2}
+    max-alts-group-positions: ${QUANT_RISK_MAX_ALTS_GROUP_POSITIONS:2}
+    max-daily-loss-pct-with-unrealized: ${QUANT_RISK_MAX_DAILY_LOSS_PCT_WITH_UPNL:3.0}
+    daily-loss-action: ${QUANT_RISK_DAILY_LOSS_ACTION:REJECT_NEW_ENTRIES}
+    kill-switch: ${QUANT_RISK_KILL_SWITCH:false}
 
 trading:
   mode: ${TRADING_MODE:DISABLED}
@@ -386,3 +440,12 @@ notification:
     chat-id: ${TELEGRAM_CHAT_ID:}
     send-timeout-seconds: ${TELEGRAM_SEND_TIMEOUT_SECONDS:8}
     max-attempts: ${TELEGRAM_MAX_ATTEMPTS:5}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,metrics
+  metrics:
+    tags:
+      application: quant-assistant

@@ -19,6 +19,7 @@ import org.springframework.stereotype.Service;
 public class AutoTradeBudgetService {
     private final AgentProperties agentProperties;
     private final Map<UUID, BudgetReservation> reservations = new LinkedHashMap<>();
+    private final Map<UUID, Long> reservationAgentIds = new LinkedHashMap<>();
     private final BudgetReservationRepository repository;
 
     public AutoTradeBudgetService(AgentProperties agentProperties) {
@@ -108,6 +109,60 @@ public class AutoTradeBudgetService {
         reservations.put(id, reservation);
         save(reservation);
         return reservation;
+    }
+
+    /**
+     * 按 Agent 维度预占预算（复用 {@code auto_trade_budget_reservation.agent_id} 列）。
+     */
+    public synchronized BudgetReservation reserveAgentBudget(Long agentId, UUID planId, UUID pendingOrderId,
+                                                             String symbol, BigDecimal amount,
+                                                             BigDecimal agentTotalBudgetUsdt) {
+        BigDecimal normalized = money(amount);
+        if (normalized.signum() <= 0) {
+            return rejected(planId, pendingOrderId, symbol, normalized, "BUDGET_ORDER_MARGIN_BELOW_MIN");
+        }
+        BigDecimal totalBudget = money(agentTotalBudgetUsdt);
+        BigDecimal occupied = activeAgentBudget(agentId);
+        BigDecimal remaining = totalBudget.subtract(occupied);
+        if (remaining.compareTo(normalized) < 0) {
+            return rejected(planId, pendingOrderId, symbol, normalized, "AGENT_BUDGET_EXHAUSTED");
+        }
+        UUID id = UUID.randomUUID();
+        Instant now = Instant.now();
+        BudgetReservation reservation = new BudgetReservation(id, planId, pendingOrderId, currentUserName(), symbol, normalized,
+                BudgetReservationStatus.RESERVED, now, now, "AGENT_RESERVED");
+        reservations.put(id, reservation);
+        if (agentId != null) {
+            reservationAgentIds.put(id, agentId);
+        }
+        save(reservation);
+        return reservation;
+    }
+
+    public synchronized BigDecimal activeAgentBudget(Long agentId) {
+        if (agentId == null) {
+            return usedBudget().add(reservedBudget());
+        }
+        List<BudgetReservation> agentActive = activeAgentReservations(agentId);
+        return agentActive.stream()
+                .map(BudgetReservation::amount)
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
+    }
+
+    private List<BudgetReservation> activeAgentReservations(Long agentId) {
+        if (repository == null) {
+            return new ArrayList<>(reservations.values()).stream()
+                    .filter(item -> currentUserName().equals(item.userName()))
+                    .filter(AutoTradeBudgetService::active)
+                    .filter(item -> agentId.equals(reservationAgentIds.get(item.reservationId())))
+                    .toList();
+        }
+        List<BudgetReservationEntity> rows = repository.findByUserNameAndAgentIdAndStatusIn(
+                currentUserName(), agentId, List.of("RESERVED", "USED"));
+        if (rows == null) {
+            return List.of();
+        }
+        return rows.stream().map(this::fromEntity).toList();
     }
 
     public synchronized Optional<BudgetReservation> reservation(UUID reservationId) {
@@ -280,6 +335,10 @@ public class AutoTradeBudgetService {
         entity.setPlanId(reservation.planId() == null ? null : reservation.planId().toString());
         entity.setPendingOrderId(reservation.pendingOrderId() == null ? null : reservation.pendingOrderId().toString());
         entity.setUserName(reservation.userName());
+        Long agentId = reservationAgentIds.get(reservation.reservationId());
+        if (agentId != null) {
+            entity.setAgentId(agentId);
+        }
         entity.setSymbol(reservation.symbol());
         entity.setAmount(reservation.amount());
         entity.setStatus(reservation.status().name());
@@ -311,6 +370,9 @@ public class AutoTradeBudgetService {
                 entity.getReason()
         );
         reservations.put(reservation.reservationId(), reservation);
+        if (entity.getAgentId() != null) {
+            reservationAgentIds.put(reservation.reservationId(), entity.getAgentId());
+        }
         return reservation;
     }
 

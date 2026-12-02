@@ -1,8 +1,10 @@
 package com.example.quant.crypto;
 
 import com.example.quant.account.OkxAccountBindingService;
+import com.example.quant.auth.AuthUserContext;
 import com.example.quant.config.OkxProperties;
 import com.example.quant.okxtrade.OkxApiRejectedException;
+import com.example.quant.okxtrade.OrderNotSubmittedException;
 import com.example.quant.config.TradingMode;
 import com.example.quant.config.TradingProperties;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -37,6 +39,7 @@ public class OkxRestClient {
     private final ObjectMapper objectMapper;
     private final HttpClient httpClient;
     private TradingMode tradingMode = TradingMode.DISABLED;
+    private OkxRestResilience resilience;
     private volatile long okxTimeOffsetMillis;
     private volatile long okxTimeOffsetExpiresAtMillis;
 
@@ -96,6 +99,11 @@ public class OkxRestClient {
         this.tradingMode = tradingProperties == null ? TradingMode.DISABLED : tradingProperties.mode();
     }
 
+    @Autowired(required = false)
+    void configureResilience(OkxRestResilience resilience) {
+        this.resilience = resilience;
+    }
+
     OkxRestClient(OkxProperties okxProperties, OkxAccountBindingService bindingService,
                   OkxSigner signer, ObjectMapper objectMapper, HttpClient httpClient) {
         this(okxProperties, bindingService, signer, objectMapper, httpClient, TradingMode.LIVE);
@@ -114,6 +122,8 @@ public class OkxRestClient {
     public String status() {
         return "okx-rest-client-ready";
     }
+
+    public TradingMode tradingMode() { return tradingMode; }
 
     public boolean hasCredentials() {
         return credentials().isPresent();
@@ -157,6 +167,18 @@ public class OkxRestClient {
     public JsonNode privateGet(String requestPath) {
         OkxAccountBindingService.OkxCredentials credentials = credentials()
                 .orElseThrow(() -> new IllegalStateException("OKX account is not bound"));
+        return signedGet(requestPath, credentials);
+    }
+
+    /** Read using only the current user's binding. Never fall back to system credentials. */
+    public JsonNode privateGetForBoundAccount(String requestPath) {
+        AuthUserContext.currentUsername().orElseThrow(() -> new IllegalStateException("OKX account owner is required"));
+        AuthUserContext.requiresBoundOkxAccount(); // Validate any enclosing strict owner before looking up a binding.
+        return signedGet(requestPath, bindingService.readOnlyCredentials()
+                .orElseThrow(() -> new IllegalStateException("OKX account is not bound")));
+    }
+
+    private JsonNode signedGet(String requestPath, OkxAccountBindingService.OkxCredentials credentials) {
         String timestamp = okxTimestamp();
         String signature = signer.sign(timestamp, "GET", requestPath, "", credentials.secret());
         HttpRequest.Builder builder = requestBuilder(requestPath)
@@ -178,8 +200,12 @@ public class OkxRestClient {
     }
 
     private JsonNode privatePostJson(String requestPath, Object payload) {
-        OkxAccountBindingService.OkxCredentials credentials = credentials()
-                .orElseThrow(() -> new IllegalStateException("OKX account is not bound"));
+        OkxAccountBindingService.OkxCredentials credentials;
+        try {
+            credentials = credentials().orElseThrow(() -> new IllegalStateException("OKX account is not bound"));
+        } catch (RuntimeException unavailable) {
+            throw new OrderNotSubmittedException("OKX account credentials unavailable before submission", unavailable);
+        }
         try {
             String body = objectMapper.writeValueAsString(payload);
             String timestamp = okxTimestamp();
@@ -203,6 +229,7 @@ public class OkxRestClient {
     }
 
     private Optional<OkxAccountBindingService.OkxCredentials> credentials() {
+        if (AuthUserContext.requiresBoundOkxAccount()) return bindingService.readOnlyCredentials();
         Optional<OkxAccountBindingService.OkxCredentials> bound = bindingService.credentials();
         if (bound.isPresent()) {
             return bound;
@@ -267,6 +294,16 @@ public class OkxRestClient {
     }
 
     private JsonNode send(HttpRequest request) {
+        OkxRestResilience activeResilience = this.resilience;
+        if (activeResilience != null && request != null && request.uri() != null) {
+            String path = request.uri().getPath();
+            String method = request.method();
+            return activeResilience.execute(path, method, () -> sendOnce(request));
+        }
+        return sendOnce(request);
+    }
+
+    private JsonNode sendOnce(HttpRequest request) {
         try {
             HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() < 200 || response.statusCode() >= 300) {

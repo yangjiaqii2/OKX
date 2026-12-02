@@ -1,6 +1,10 @@
 package com.example.quant.agent.platform;
 
 import com.example.quant.account.OkxCredentialStore;
+import com.example.quant.account.PositionSnapshotService;
+import com.example.quant.account.dto.PositionSummary;
+import com.example.quant.agent.budget.AutoTradeBudgetService;
+import com.example.quant.agent.budget.BudgetReservation;
 import com.example.quant.agent.execution.AutoTradeRecordService;
 import com.example.quant.ai.AiAnalysisService;
 import com.example.quant.ai.LlmRuntimeConfig;
@@ -12,8 +16,11 @@ import com.example.quant.crypto.dto.ContractCandidate;
 import com.example.quant.crypto.selection.V2SelectionScoreResult;
 import com.example.quant.market.DirectionBias;
 import com.example.quant.market.MarketType;
+import com.example.quant.okxtrade.OkxCurrentOrderService;
+import com.example.quant.okxtrade.OkxCurrentOrderView;
 import com.example.quant.order.OrderConfirmService;
 import com.example.quant.order.OrderExecutionResult;
+import com.example.quant.order.OrderStatus;
 import com.example.quant.order.PendingOrder;
 import com.example.quant.order.PendingOrderService;
 import com.example.quant.system.SystemControlService;
@@ -65,6 +72,22 @@ public class TradingAgentOrchestrator {
     private SystemControlService systemControlService;
     private AgentMemoryService memoryService;
     private AutoTradeRecordService autoTradeRecordService;
+    private PositionSnapshotService positionSnapshotService;
+    private OkxCurrentOrderService okxCurrentOrderService;
+    private AutoTradeBudgetService budgetService;
+
+    private static final Set<OrderStatus> ACTIVE_LOCAL_ORDER_STATUSES = Set.of(
+            OrderStatus.PENDING_CONFIRM,
+            OrderStatus.BUDGET_RESERVED,
+            OrderStatus.CONFIRMING,
+            OrderStatus.SUBMITTING,
+            OrderStatus.UNKNOWN_SUBMIT_STATUS,
+            OrderStatus.SUBMITTED,
+            OrderStatus.PROTECTION_SUBMITTED,
+            OrderStatus.ACTIVE,
+            OrderStatus.ACTIVE_WITH_TP_WARNING,
+            OrderStatus.SIDEWAYS_TIMEOUT_TP_ADJUSTED
+    );
 
     private static final ExecutorService AGENT_DISPATCH_POOL = Executors.newFixedThreadPool(6, runnable -> {
         Thread thread = new Thread(runnable, "agent-dispatch-worker");
@@ -91,6 +114,17 @@ public class TradingAgentOrchestrator {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     void configureAutoTradeRecordService(AutoTradeRecordService autoTradeRecordService) {
         this.autoTradeRecordService = autoTradeRecordService;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void configurePositionAndBudgetGuards(
+            PositionSnapshotService positionSnapshotService,
+            OkxCurrentOrderService okxCurrentOrderService,
+            AutoTradeBudgetService budgetService
+    ) {
+        this.positionSnapshotService = positionSnapshotService;
+        this.okxCurrentOrderService = okxCurrentOrderService;
+        this.budgetService = budgetService;
     }
 
     public TradingAgentOrchestrator(
@@ -122,7 +156,11 @@ public class TradingAgentOrchestrator {
             List<ContractCandidate> candidates,
             Map<String, V2SelectionScoreResult> v2Scores
     ) {
-        List<TradingAgentEntity> runningAgents = agentRepository.findByStatusOrderByUpdatedAtAsc(TradingAgentStatus.RUNNING);
+        List<TradingAgentEntity> runningAgents = agentRepository.findByStatusOrderByUpdatedAtAsc(TradingAgentStatus.RUNNING)
+                .stream()
+                // P3: 单币模式 Agent 由快层事件驱动，不再参与全量候选筛选
+                .filter(agent -> agent.getMode() != TradingAgentMode.SINGLE_SYMBOL)
+                .toList();
         if (runningAgents.isEmpty()) {
             return 0;
         }
@@ -340,6 +378,55 @@ public class TradingAgentOrchestrator {
                 return persistRun(agent, scanId, decision, selectedInstId, selectedDirection, llmModel, summaryReason, errorCode, steps, elapsedMs(startedAt));
             }
 
+            // P0: 非 PAPER 模式跨轮持仓/挂单同币种去重 + maxOpenPositions 硬校验
+            if (agent.getRunMode() != TradingAgentRunMode.PAPER) {
+                Set<String> heldOrPendingSymbols;
+                try {
+                    heldOrPendingSymbols = collectHeldOrPendingSymbols(agent.getUserName());
+                } catch (RuntimeException ex) {
+                    decision = "BLOCKED";
+                    errorCode = "POSITION_OR_ORDER_SNAPSHOT_UNAVAILABLE";
+                    summaryReason = "下单前查询持仓/挂单失败，已拒绝开仓：" + truncate(ex.getMessage(), 200);
+                    steps.add(new AgentRunStep(stepNo++, "RISK_GATE", "BLOCKED", summaryReason, elapsedMs(gateStart)));
+                    return persistRun(agent, scanId, decision, selectedInstId, selectedDirection, llmModel, summaryReason, errorCode, steps, elapsedMs(startedAt));
+                }
+
+                int maxOpen = Math.max(1, agent.getMaxOpenPositions());
+                if (heldOrPendingSymbols.size() >= maxOpen) {
+                    decision = "BLOCKED";
+                    errorCode = "AGENT_MAX_OPEN_POSITIONS_REACHED";
+                    summaryReason = "当前活跃持仓/挂单数 (" + heldOrPendingSymbols.size()
+                            + ") 已达该 Agent 上限 (" + maxOpen + ")，禁止继续开仓";
+                    steps.add(new AgentRunStep(stepNo++, "RISK_GATE", "BLOCKED", summaryReason, elapsedMs(gateStart)));
+                    return persistRun(agent, scanId, decision, selectedInstId, selectedDirection, llmModel, summaryReason, errorCode, steps, elapsedMs(startedAt));
+                }
+
+                if (heldOrPendingSymbols.contains(selectedInstId.toUpperCase())) {
+                    ContractCandidate backupCandidate = (!backupInstId.isEmpty() && !backupInstId.equalsIgnoreCase(selectedInstId))
+                            ? filtered.stream().filter(c -> backupInstId.equalsIgnoreCase(c.instId())).findFirst().orElse(null)
+                            : null;
+                    if (backupCandidate != null
+                            && !heldOrPendingSymbols.contains(backupCandidate.instId().toUpperCase())
+                            && userClaimedSymbols.add(backupCandidate.instId())) {
+                        String originalInstId = selectedInstId;
+                        chosen = backupCandidate;
+                        chosenCandidate = backupCandidate;
+                        selectedInstId = backupCandidate.instId();
+                        selectedDirection = backupCandidate.trendDirection() == DirectionBias.BEARISH ? "SHORT" : "LONG";
+                        steps.add(new AgentRunStep(stepNo++, "RISK_GATE", "PASSED",
+                                "首选标的 " + originalInstId + " 已有持仓或活跃挂单，已切换至备选标的 "
+                                        + selectedInstId + " (" + selectedDirection + ")",
+                                elapsedMs(gateStart)));
+                    } else {
+                        decision = "BLOCKED";
+                        errorCode = "SYMBOL_ALREADY_HELD_OR_PENDING";
+                        summaryReason = "账户已持有 " + selectedInstId + " 仓位或存在活跃挂单，禁止跨轮重复开仓/合仓";
+                        steps.add(new AgentRunStep(stepNo++, "RISK_GATE", "BLOCKED", summaryReason, elapsedMs(gateStart)));
+                        return persistRun(agent, scanId, decision, selectedInstId, selectedDirection, llmModel, summaryReason, errorCode, steps, elapsedMs(startedAt));
+                    }
+                }
+            }
+
             steps.add(new AgentRunStep(stepNo++, "RISK_GATE", "PASSED",
                     "通过硬风控校验（预算 " + agent.getAllocatedBudgetUsdt().stripTrailingZeros().toPlainString()
                             + " USDT / 杠杆 ≤ " + agent.getMaxLeverage()
@@ -406,13 +493,40 @@ public class TradingAgentOrchestrator {
                         steps.add(new AgentRunStep(stepNo++, "EXECUTION", "BLOCKED", summaryReason, elapsedMs(execStart)));
                     } else {
                         PendingOrder[] createdOrderRef = new PendingOrder[1];
+                        String[] budgetBlockReasonRef = new String[1];
+                        String finalSelectedInstId = selectedInstId;
                         OrderExecutionResult execResult = AuthUserContext.callAs(agent.getUserName(), () -> {
-                            PendingOrder pending = pendingOrderService.createPendingOrder(MarketType.OKX_SWAP, plan);
-                            createdOrderRef[0] = pending;
-                            return orderConfirmService.confirmAgentAuto(
-                                    pending.id(), perTradeMargin, agent.getMaxLeverage(),
-                                    agent.getMaxSingleLossPct(), agent.getMaxDailyLossPct());
+                            UUID pendingOrderId = UUID.randomUUID();
+                            BudgetReservation reservation = null;
+                            if (budgetService != null) {
+                                reservation = budgetService.reserveAgentBudget(
+                                        agent.getId(), plan.id(), pendingOrderId, finalSelectedInstId,
+                                        perTradeMargin, agent.getAllocatedBudgetUsdt());
+                                if (!reservation.reserved()) {
+                                    budgetBlockReasonRef[0] = reservation.reason();
+                                    return OrderExecutionResult.rejected("Agent 预算不足：" + reservation.reason());
+                                }
+                            }
+                            try {
+                                PendingOrder pending = reservation != null
+                                        ? pendingOrderService.createAutoPendingOrder(
+                                                MarketType.OKX_SWAP, plan, pendingOrderId,
+                                                perTradeMargin, reservation.reservationId(), null, null)
+                                        : pendingOrderService.createPendingOrder(MarketType.OKX_SWAP, plan);
+                                createdOrderRef[0] = pending;
+                                return orderConfirmService.confirmAgentAuto(
+                                        pending.id(), perTradeMargin, agent.getMaxLeverage(),
+                                        agent.getMaxSingleLossPct(), agent.getMaxDailyLossPct());
+                            } catch (RuntimeException ex) {
+                                if (reservation != null && budgetService != null) {
+                                    budgetService.release(reservation.reservationId(), "AGENT_ORDER_CREATE_FAILED");
+                                }
+                                throw ex;
+                            }
                         });
+                        if (budgetBlockReasonRef[0] != null) {
+                            errorCode = budgetBlockReasonRef[0];
+                        }
                         PendingOrder createdOrder = createdOrderRef[0];
                         BigDecimal actualMargin = createdOrder != null && createdOrder.marginAmount() != null
                                 && createdOrder.marginAmount().signum() > 0
@@ -625,6 +739,56 @@ public class TradingAgentOrchestrator {
                 .filter(s -> !s.isEmpty())
                 .map(String::toUpperCase)
                 .collect(Collectors.toSet());
+    }
+
+    private Set<String> collectHeldOrPendingSymbols(String userName) {
+        return AuthUserContext.callAs(userName, () -> {
+            Set<String> symbols = new HashSet<>();
+            if (positionSnapshotService != null) {
+                List<PositionSummary> positions = positionSnapshotService.positions();
+                if (positions != null) {
+                    for (PositionSummary pos : positions) {
+                        if (pos != null && pos.instId() != null && !pos.instId().isBlank()
+                                && isNonZeroSize(pos.size())) {
+                            symbols.add(pos.instId().trim().toUpperCase());
+                        }
+                    }
+                }
+            }
+            if (okxCurrentOrderService != null) {
+                List<OkxCurrentOrderView> openOrders = okxCurrentOrderService.currentOrders();
+                if (openOrders != null) {
+                    for (OkxCurrentOrderView ord : openOrders) {
+                        if (ord != null && ord.instId() != null && !ord.instId().isBlank()) {
+                            symbols.add(ord.instId().trim().toUpperCase());
+                        }
+                    }
+                }
+            }
+            if (pendingOrderService != null) {
+                List<PendingOrder> localOrders = pendingOrderService.allOrders();
+                if (localOrders != null) {
+                    for (PendingOrder order : localOrders) {
+                        if (order != null && order.instId() != null && !order.instId().isBlank()
+                                && order.status() != null && ACTIVE_LOCAL_ORDER_STATUSES.contains(order.status())) {
+                            symbols.add(order.instId().trim().toUpperCase());
+                        }
+                    }
+                }
+            }
+            return symbols;
+        });
+    }
+
+    private static boolean isNonZeroSize(String rawSize) {
+        if (rawSize == null || rawSize.isBlank()) {
+            return false;
+        }
+        try {
+            return new BigDecimal(rawSize.trim()).signum() != 0;
+        } catch (NumberFormatException ex) {
+            return false;
+        }
     }
 
     private static boolean containsCandleChangedReason(TradePlan plan) {

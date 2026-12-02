@@ -1,0 +1,1 @@
+ALTER TABLE quant_trading_agent ADD COLUMN revision BIGINT NOT NULL DEFAULT 0;

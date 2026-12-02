@@ -170,6 +170,7 @@ public class OkxInstrumentRulesService implements OkxInstrumentRulesProvider {
         BigDecimal minSize = decimal(instrument, "minSz");
         BigDecimal tickSize = decimal(instrument, "tickSz");
         int maxLeverage = parseMaxLeverage(instrument.path("lever").asText("0"));
+        BigDecimal maxMarketSize = decimal(instrument, "maxMktSz");
         if (contractValue.signum() <= 0 || contractValueCurrency.isBlank()
                 || lotSize.signum() <= 0 || minSize.signum() <= 0 || tickSize.signum() <= 0) {
             return null;
@@ -181,7 +182,8 @@ public class OkxInstrumentRulesService implements OkxInstrumentRulesProvider {
                 lotSize,
                 minSize,
                 tickSize,
-                maxLeverage
+                maxLeverage,
+                maxMarketSize
         );
     }
 

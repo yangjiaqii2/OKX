@@ -1,5 +1,41 @@
 import { postParams, quantFetch } from './http';
 
+export type FixedExitPolicy = {
+  rPct: number;
+  tp1R: number;
+  tp2R: number;
+  tp3R: number;
+  tp1Pct: number;
+  tp2Pct: number;
+  stage1LockR: number;
+  stage2LockR: number;
+  feePct: number;
+  slipPct: number;
+  liquidationBufferPct: number;
+  singleTpLevel: number;
+  postOnlyMaxRetries: number;
+  postOnlyMaxDeviationPct: number;
+  tp1Type: 'POST_ONLY' | 'MARK_MARKET';
+  tp2Type: 'POST_ONLY' | 'MARK_MARKET';
+  tp3Type: 'MARK_MARKET';
+  stopType: 'MARK_MARKET';
+};
+export type ExitOverrides = Partial<Record<keyof FixedExitPolicy, string>>;
+export type ResolvedExitPolicy = {
+  policy: FixedExitPolicy & { feeSource: string };
+  sources: Record<keyof FixedExitPolicy, string>;
+};
+export type ExitCostMigrationReport = {
+  generatedAt: string;
+  scannedAgents: number;
+  filteredAgents: number;
+  agents: {
+    agentId: number; name: string; symbol: string; rPct: number; feePct: number; feeSource: string;
+    slipPct: number; slipSource: string; costPct: number; requiredRPct: number;
+    recommendedRPct: number; reason: string;
+  }[];
+};
+
 export const quantApi = {
   contractCandidates: () => quantFetch('/contract/candidates'),
   aiContractSelection: () => quantFetch('/contract/ai-selection'),
@@ -75,6 +111,9 @@ export const quantApi = {
     quantFetch(`/llm/profiles/${encodeURIComponent(String(id))}`, { method: 'DELETE' }),
   agentTemplates: () => quantFetch('/agents/templates'),
   agents: () => quantFetch('/agents'),
+  exitPolicyDefaults: (symbol: string) =>
+    quantFetch<ResolvedExitPolicy>(`/agents/exit-policy/defaults?symbol=${encodeURIComponent(symbol)}`),
+  exitCostReport: () => quantFetch<ExitCostMigrationReport>('/agents/exit-policy/migration-report'),
   saveAgent: (payload: Record<string, unknown>) =>
     quantFetch('/agents', {
       method: 'POST',
@@ -89,6 +128,16 @@ export const quantApi = {
     quantFetch(`/agents/${encodeURIComponent(String(id))}/run-once`, { method: 'POST' }),
   agentRuns: (id: number, limit = 20) =>
     quantFetch(`/agents/${encodeURIComponent(String(id))}/runs?limit=${encodeURIComponent(String(limit))}`),
+  agentTrades: (id: number, limit = 30) =>
+    quantFetch(`/agents/${encodeURIComponent(String(id))}/trades?limit=${encodeURIComponent(String(limit))}`),
+  allAgentTrades: (params: { limit?: number; status?: string } = {}) => {
+    const q = new URLSearchParams();
+    q.set('limit', String(params.limit ?? 100));
+    if (params.status) q.set('status', params.status);
+    return quantFetch(`/agents/all-trades?${q.toString()}`);
+  },
+  agentCandles: (id: number, limit = 60) =>
+    quantFetch(`/agents/${encodeURIComponent(String(id))}/candles?limit=${encodeURIComponent(String(limit))}`),
   deleteAgent: (id: number) =>
     quantFetch(`/agents/${encodeURIComponent(String(id))}`, { method: 'DELETE' }),
   agentWsStatus: () => quantFetch('/agents/ws-status'),

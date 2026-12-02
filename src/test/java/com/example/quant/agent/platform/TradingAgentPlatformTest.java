@@ -115,6 +115,51 @@ class TradingAgentPlatformTest {
     }
 
     @Test
+    void restartingAnUnboundFixedAgentReacquiresItsOwnSymbolOrReportsConflict() {
+        var fixed = agentService.saveForUser("alice", fixedAgentRisk(null, null));
+        var entity = agents.get(0);
+        entity.setRunMode(TradingAgentRunMode.PAPER);
+        entity.setActiveSymbol(null);
+        when(agentRepository.findByUserNameAndActiveSymbol("alice", "ETH-USDT-SWAP"))
+                .thenReturn(Optional.of(new TradingAgentEntity()), Optional.empty());
+        assertThatThrownBy(() -> agentService.startForUser("alice", fixed.id())).hasMessageContaining("已绑定其他");
+        assertThat(entity.getStatus()).isEqualTo(TradingAgentStatus.PAUSED);
+        var restarted = agentService.startForUser("alice", fixed.id());
+        assertThat(restarted.activeSymbol()).isEqualTo("ETH-USDT-SWAP");
+        assertThat(restarted.status()).isEqualTo("RUNNING");
+    }
+
+    private SaveTradingAgentRequest fixedAgentRisk(Long id, String pct) {
+        return new SaveTradingAgentRequest(id, "ETH", null, "AUTO", null, new BigDecimal("70000"),
+                1, 100, null, null, pct == null ? null : new BigDecimal(pct), null, "BOTH", null,
+                null, null, true, 1, "ETH-USDT-SWAP", null, null);
+    }
+
+    @Test
+    void fixedAgentCanSetLossOnCreateAndEditAndOlderClientsPreserveIt() {
+        var first = agentService.saveForUser("alice", fixedAgentRisk(null, "50"));
+        assertThat(first.maxSingleLossPct()).isEqualByComparingTo("50");
+        assertThat(agentService.saveForUser("alice", fixedAgentRisk(first.id(), null)).maxSingleLossPct())
+                .isEqualByComparingTo("50");
+        assertThat(agentService.saveForUser("alice", fixedAgentRisk(first.id(), "10.125")).maxSingleLossPct())
+                .isEqualByComparingTo("10.125");
+        var other = agentService.saveForUser("alice", fixedAgentRisk(null, null));
+        assertThat(other.maxSingleLossPct()).isEqualByComparingTo("1.5");
+    }
+
+    @Test
+    void fixedAgentValidatesLossRangeAndStoredPrecision() {
+        for (String pct : List.of("0", "0.199", "100.001", "1.2345")) {
+            assertThatThrownBy(() -> agentService.saveForUser("alice", fixedAgentRisk(null, pct)))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("单笔可承受亏损上限");
+        }
+        for (String pct : List.of("0.2000", "100")) {
+            assertThat(agentService.saveForUser("alice", fixedAgentRisk(null, pct)).maxSingleLossPct())
+                    .isEqualByComparingTo(pct);
+        }
+    }
+
+    @Test
     void enforcesPlatformHardRiskCapsAndByokRequirementBeforeStart() {
         TradingAgentView created = agentService.saveForUser("alice", new SaveTradingAgentRequest(
                 null, "HighRiskAttempt", "CUSTOM", "PAPER", null,

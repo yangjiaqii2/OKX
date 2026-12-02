@@ -8,6 +8,8 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.example.quant.account.OkxAccountBindingService;
+import com.example.quant.auth.AuthUserContext;
+import com.example.quant.okxtrade.OrderNotSubmittedException;
 import com.example.quant.account.OkxCredentialCodec;
 import com.example.quant.account.OkxCredentialStore;
 import com.example.quant.account.StoredOkxCredential;
@@ -32,6 +34,28 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentMatchers;
 
 class OkxRestClientTest {
+    @Test
+    void unbindBetweenRiskCheckAndSubmissionNeverUsesSystemCredentials() {
+        var binding = mock(OkxAccountBindingService.class);
+        var bound = new AtomicReference<>(Optional.of(new OkxAccountBindingService.OkxCredentials("fixture", "s", "p")));
+        when(binding.readOnlyCredentials()).thenAnswer(i -> bound.get());
+        var transport = mock(HttpClient.class);
+        var client = new OkxRestClient(new OkxProperties(new OkxProperties.Api("https://fixture.invalid", "system", "s", "p"),
+                new OkxProperties.Websocket("", "", 0, 0, 0)), binding, new OkxSigner(), new ObjectMapper(), transport);
+        AuthUserContext.withBoundOkxAccount("alice", () -> {
+            assertThat(client.hasCredentials()).isTrue();
+            bound.set(Optional.empty());
+            assertThat(client.hasCredentials()).isFalse();
+            assertThatThrownBy(() -> client.privateGet("/fixture")).hasMessageContaining("not bound");
+            assertThatThrownBy(() -> client.privatePost("/fixture", Map.of())).isInstanceOf(OrderNotSubmittedException.class);
+            assertThatThrownBy(() -> AuthUserContext.callAs("bob", client::hasCredentials))
+                    .hasMessage("OKX account owner changed");
+            return null;
+        });
+        org.mockito.Mockito.verifyNoInteractions(transport);
+        assertThat(client.hasCredentials()).isTrue(); // The independent system scope still resolves its config.
+    }
+
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {
             "{\"code\":\"50004\",\"msg\":\"API endpoint request timeout\",\"data\":[]}",

@@ -14,7 +14,7 @@ public class OkxApiRejectedException extends IllegalStateException {
         }
         // OKX explicitly states that 50004 does not establish success or failure.
         // Service/system failures also remain uncertain until read back.
-        if (java.util.Set.of("50001", "50004", "50013", "50026").contains(code)) {
+        if (java.util.Set.of("50001", "50004", "50013", "50026", "51149").contains(code)) {
             return new IllegalStateException("OKX_RESPONSE_OUTCOME_UNKNOWN: code=" + code + "; " + message);
         }
         return new OkxApiRejectedException(message);

@@ -11,7 +11,8 @@ public record OkxInstrumentRules(
         BigDecimal lotSize,
         BigDecimal minSize,
         BigDecimal tickSize,
-        int maxLeverage
+        int maxLeverage,
+        BigDecimal maxMarketSize
 ) {
     private static final BigDecimal DEFAULT_STEP = BigDecimal.ONE;
 
@@ -23,7 +24,19 @@ public record OkxInstrumentRules(
             BigDecimal minSize,
             BigDecimal tickSize
     ) {
-        this(instId, contractValue, contractValueCurrency, lotSize, minSize, tickSize, 0);
+        this(instId, contractValue, contractValueCurrency, lotSize, minSize, tickSize, 0, BigDecimal.ZERO);
+    }
+
+    public OkxInstrumentRules(
+            String instId,
+            BigDecimal contractValue,
+            String contractValueCurrency,
+            BigDecimal lotSize,
+            BigDecimal minSize,
+            BigDecimal tickSize,
+            int maxLeverage
+    ) {
+        this(instId, contractValue, contractValueCurrency, lotSize, minSize, tickSize, maxLeverage, BigDecimal.ZERO);
     }
 
     public OkxInstrumentRules {
@@ -35,11 +48,26 @@ public record OkxInstrumentRules(
                 ? baseCurrency(instId)
                 : contractValueCurrency;
         maxLeverage = Math.max(0, maxLeverage);
+        maxMarketSize = maxMarketSize != null && maxMarketSize.signum() > 0 ? maxMarketSize : BigDecimal.ZERO;
     }
 
     public static OkxInstrumentRules defaultFor(String instId) {
         return new OkxInstrumentRules(instId, BigDecimal.ONE, baseCurrency(instId),
-                DEFAULT_STEP, DEFAULT_STEP, BigDecimal.ZERO, 0);
+                DEFAULT_STEP, DEFAULT_STEP, BigDecimal.ZERO, 0, BigDecimal.ZERO);
+    }
+
+    /**
+     * 将张数按 OKX 单笔市价最大下单张数 {@code maxMktSz} 封顶（向下按 lotSz 对齐）。
+     */
+    public BigDecimal capToMaxMarketSize(BigDecimal contractSize) {
+        if (contractSize == null || contractSize.signum() <= 0) {
+            return BigDecimal.ZERO;
+        }
+        if (maxMarketSize != null && maxMarketSize.signum() > 0 && contractSize.compareTo(maxMarketSize) > 0) {
+            BigDecimal capped = floorToLot(maxMarketSize);
+            return capped.compareTo(minSize) < 0 ? BigDecimal.ZERO : capped;
+        }
+        return contractSize;
     }
 
     /**

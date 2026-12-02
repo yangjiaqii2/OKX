@@ -1,5 +1,6 @@
 package com.example.quant;
 
+import com.example.quant.config.AccountRiskProperties;
 import com.example.quant.config.AiProperties;
 import com.example.quant.config.AgentProperties;
 import com.example.quant.config.AkShareProperties;
@@ -8,6 +9,8 @@ import com.example.quant.config.ContractProperties;
 import com.example.quant.config.MailProperties;
 import com.example.quant.config.NewsProperties;
 import com.example.quant.config.OkxProperties;
+import com.example.quant.config.RealtimeProperties;
+import com.example.quant.config.SingleSymbolProperties;
 import com.example.quant.config.StockProperties;
 import com.example.quant.config.SystemFxRateProperties;
 import com.example.quant.config.TradingProperties;
@@ -31,7 +34,10 @@ import org.springframework.scheduling.annotation.EnableScheduling;
         AuthProperties.class,
         MailProperties.class,
         SystemFxRateProperties.class,
-        NotificationProperties.class
+        NotificationProperties.class,
+        SingleSymbolProperties.class,
+        RealtimeProperties.class,
+        AccountRiskProperties.class
 })
 public class QuantAssistantApplication {
 

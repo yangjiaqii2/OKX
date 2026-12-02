@@ -72,7 +72,7 @@ class OkxContractScannerTest {
         List<ContractCandidate> candidates = scanner.scan();
 
         assertThat(client.fundingCalls.values()).isNotEmpty().containsOnly(1);
-        assertThat(candidates).hasSize(10);
+        assertThat(candidates).hasSize(20);
         assertThat(candidates.get(0).instId()).isEqualTo("TREND-USDT-SWAP");
         assertThat(candidates.get(0).volume24h()).isLessThan(candidates.stream()
                 .map(ContractCandidate::volume24h)

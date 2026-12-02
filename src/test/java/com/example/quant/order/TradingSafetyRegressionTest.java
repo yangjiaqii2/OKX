@@ -309,7 +309,8 @@ class TradingSafetyRegressionTest {
     @ParameterizedTest
     @ValueSource(strings = {"{\"code\":\"50004\",\"msg\":\"endpoint timeout\",\"data\":[]}",
             "{\"code\":\"1\",\"data\":[{\"sCode\":\"50004\",\"sMsg\":\"timeout\"}]}",
-            "{\"code\":\"0\",\"data\":[{\"sCode\":\"50004\",\"sMsg\":\"timeout\"}]}"})
+            "{\"code\":\"0\",\"data\":[{\"sCode\":\"50004\",\"sMsg\":\"timeout\"}]}",
+            "{\"code\":\"0\",\"data\":[{\"sCode\":\"51149\",\"sMsg\":\"order timed out\"}]}"})
     void exchangeTimeoutCodeKeepsUnknownAndBudget(String response) throws Exception {
         PendingOrder pending = order(false);
         OkxOrderGateway gateway = mock(OkxOrderGateway.class);

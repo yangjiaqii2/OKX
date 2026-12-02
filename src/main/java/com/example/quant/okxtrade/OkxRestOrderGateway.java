@@ -70,7 +70,9 @@ public class OkxRestOrderGateway implements OkxOrderGateway {
         log.info("POST OKX /api/v5/trade/order instId={} side={} posSide={} ordType={} sz={} clOrdId={}",
                 payload.get("instId"), payload.get("side"), payload.get("posSide"), payload.get("ordType"),
                 payload.get("sz"), payload.getOrDefault("clOrdId", ""));
-        return okxRestClient.privatePost("/api/v5/trade/order", payload);
+        var wire = new java.util.LinkedHashMap<>(payload);
+        if ("long".equals(wire.get("posSide")) || "short".equals(wire.get("posSide"))) wire.remove("reduceOnly");
+        return okxRestClient.privatePost("/api/v5/trade/order", wire);
     }
 
     @Override
@@ -108,7 +110,10 @@ public class OkxRestOrderGateway implements OkxOrderGateway {
     public JsonNode currentOrders(Map<String, String> payload) {
         String instType = payload.getOrDefault("instType", "SWAP");
         log.info("GET OKX /api/v5/trade/orders-pending instType={}", instType);
-        return okxRestClient.privateGet("/api/v5/trade/orders-pending?instType=" + OkxRestClient.encode(instType));
+        return okxRestClient.privateGet("/api/v5/trade/orders-pending?instType=" + OkxRestClient.encode(instType)
+                + (payload.containsKey("instId") ? "&instId=" + OkxRestClient.encode(payload.get("instId")) : "")
+                + (payload.containsKey("after") ? "&after=" + OkxRestClient.encode(payload.get("after")) : "")
+                + (payload.containsKey("limit") ? "&limit=" + OkxRestClient.encode(payload.get("limit")) : ""));
     }
 
     @Override
@@ -123,12 +128,53 @@ public class OkxRestOrderGateway implements OkxOrderGateway {
         if (!ordId.isBlank()) {
             query += "&ordId=" + OkxRestClient.encode(ordId);
         }
-        JsonNode recent = okxRestClient.privateGet("/api/v5/trade/fills" + query);
-        if (recent != null && recent.path("data").isArray() && !recent.path("data").isEmpty()) {
-            return recent;
+        String path = "/api/v5/trade/fills" + query;
+        JsonNode response = okxRestClient.privateGet(path);
+        if (response == null || !response.path("data").isArray() || response.path("data").isEmpty()) {
+            path = "/api/v5/trade/fills-history" + query;
+            response = okxRestClient.privateGet(path);
         }
-        log.info("GET OKX historical fills fallback instId={} ordId={}", instId, ordId);
-        return okxRestClient.privateGet("/api/v5/trade/fills-history" + query);
+        return collectOrderFillPages(ordId, path, response, okxRestClient::privateGet);
+    }
+
+    public TradingMode tradingMode() { return tradingMode; }
+
+    /** All executions of an exact ordinary order, including orders spanning the three-day recent window. */
+    public JsonNode executionFillsForBoundAccount(String instrument, String orderId) {
+        if (instrument == null || instrument.isBlank() || orderId == null || orderId.isBlank())
+            throw new IllegalArgumentException("Instrument and order ID are required");
+        String path = "/api/v5/trade/fills-history?instType=SWAP&instId=" + OkxRestClient.encode(instrument)
+                + "&ordId=" + OkxRestClient.encode(orderId);
+        return collectOrderFillPages(orderId, path, okxRestClient.privateGetForBoundAccount(path),
+                okxRestClient::privateGetForBoundAccount);
+    }
+
+    private JsonNode collectOrderFillPages(String ordId, String path, JsonNode response,
+                                            java.util.function.Function<String, JsonNode> fetch) {
+        // Account-wide lookups only need the latest page. Reconciliation needs the entire order.
+        if (ordId.isBlank() || response == null || response.path("data").size() < 100) return response;
+        var combined = ((com.fasterxml.jackson.databind.node.ObjectNode) response).deepCopy();
+        var rows = combined.putArray("data");
+        var seenBills = new java.util.HashMap<String, JsonNode>();
+        var cursors = new java.util.HashSet<String>();
+        while (true) {
+            JsonNode page = response.path("data");
+            if (!page.isArray() || !"0".equals(response.path("code").asText("0"))) {
+                throw new IllegalStateException("OKX 成交明细分页查询失败");
+            }
+            for (JsonNode fill : page) {
+                String bill = fill.path("billId").asText("");
+                if (bill.isBlank()) throw new IllegalStateException("OKX 成交明细缺少 billId");
+                JsonNode existing = seenBills.putIfAbsent(bill, fill);
+                if (existing == null) rows.add(fill);
+                else if (!existing.equals(fill)) throw new IllegalStateException("OKX 成交明细重复且不一致");
+            }
+            if (page.size() < 100) return combined;
+            String after = page.get(page.size() - 1).path("billId").asText();
+            if (!cursors.add(after)) throw new IllegalStateException("OKX 成交明细分页游标重复");
+            response = fetch.apply(path + "&after=" + OkxRestClient.encode(after));
+            if (response == null) throw new IllegalStateException("OKX 成交明细分页响应缺失");
+        }
     }
 
     @Override
@@ -139,7 +185,10 @@ public class OkxRestOrderGateway implements OkxOrderGateway {
         return okxRestClient.privateGet("/api/v5/trade/orders-algo-pending?instType="
                 + OkxRestClient.encode(instType)
                 + "&ordType="
-                + OkxRestClient.encode(ordType));
+                + OkxRestClient.encode(ordType)
+                + (payload.containsKey("instId") ? "&instId=" + OkxRestClient.encode(payload.get("instId")) : "")
+                + (payload.containsKey("limit") ? "&limit=" + OkxRestClient.encode(payload.get("limit")) : "")
+                + (payload.containsKey("after") ? "&after=" + OkxRestClient.encode(payload.get("after")) : ""));
     }
 
     @Override
@@ -165,7 +214,11 @@ public class OkxRestOrderGateway implements OkxOrderGateway {
 
     @Override
     public JsonNode placeAlgoOrder(Map<String, String> payload, TradingOperationContext context) {
-        requireTradingEnabled(context, payload);
+        try {
+            requireTradingEnabled(context, payload);
+        } catch (RuntimeException ex) {
+            throw new OrderNotSubmittedException("PRE_ALGO_SETUP_FAILED: " + ex.getMessage(), ex);
+        }
         log.info("POST OKX /api/v5/trade/order-algo instId={} side={} posSide={} ordType={} sz={} clOrdId={}",
                 payload.get("instId"), payload.get("side"), payload.get("posSide"), payload.get("ordType"),
                 payload.get("sz"), payload.getOrDefault("algoClOrdId", payload.getOrDefault("clOrdId", "")));
@@ -204,6 +257,7 @@ public class OkxRestOrderGateway implements OkxOrderGateway {
                 payload.getOrDefault("reqId", ""));
         var wire = new java.util.LinkedHashMap<>(payload);
         wire.remove("posSide");
+        wire.remove("tdMode");
         return okxRestClient.privatePost("/api/v5/trade/amend-algos", wire);
     }
 
@@ -244,7 +298,35 @@ public class OkxRestOrderGateway implements OkxOrderGateway {
             return;
         }
         audit(context, payload, false, "INCREASE_EXPOSURE_BLOCKED");
-        throw new IllegalStateException("交易引擎尚未完成启动对账；新增风险操作已阻断；OKX写请求未发送");
+        TradingReadinessService.Snapshot readiness = tradingReadinessService == null
+                ? null : tradingReadinessService.snapshot();
+        String detail = describeReadinessBlock(readiness);
+        throw new IllegalStateException("交易引擎尚未完成启动对账；新增风险操作已阻断"
+                + (detail.isBlank() ? "" : "（" + detail + "）")
+                + "；OKX写请求未发送");
+    }
+
+    private static String describeReadinessBlock(TradingReadinessService.Snapshot readiness) {
+        if (readiness == null || readiness.reason() == null || readiness.reason().isBlank()) {
+            return "";
+        }
+        String r = readiness.reason();
+        if (r.contains("PRIVATE_WS_RECONCILIATION_PENDING")) {
+            return "私有行情/账户WebSocket正在连接对账中，请稍候";
+        }
+        if (r.contains("EXCHANGE_ALGO_OWNERSHIP_UNKNOWN")) {
+            return "交易所存在未识别归属的委托单 (" + r + ")";
+        }
+        if (r.contains("EXCHANGE_ORPHAN_POSITION") || r.contains("UNMANAGED_POSITIONS")) {
+            return "交易所存在未托管持仓 (" + r + ")";
+        }
+        if (r.contains("TRADING_OWNER_MISSING")) {
+            return "尚未绑定OKX交易账户";
+        }
+        if (r.contains("EXCHANGE_RECONCILIATION_FAILED")) {
+            return "OKX交易所对账失败，请检查API权限或网络";
+        }
+        return r;
     }
 
     private void audit(TradingOperationContext context, Map<String, String> payload,

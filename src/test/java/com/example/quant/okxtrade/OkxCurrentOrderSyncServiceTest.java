@@ -230,8 +230,9 @@ class OkxCurrentOrderSyncServiceTest {
                 .put("uTime", restTime);
         when(gateway.currentOrders(any())).thenReturn(snapshot);
         when(gateway.currentAlgoOrders(any())).thenAnswer(call -> {
-            assertThat(ws.apply(event)).isTrue();
-            return null;
+            Map<String, String> query = call.getArgument(0);
+            if ("oco".equals(query.get("ordType"))) assertThat(ws.apply(event)).isTrue();
+            return json.createObjectNode().set("data", json.createArrayNode());
         });
 
         var sync = new OkxCurrentOrderSyncService(new OkxCurrentOrderService(gateway), repository);

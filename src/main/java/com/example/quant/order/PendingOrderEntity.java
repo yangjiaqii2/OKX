@@ -245,6 +245,10 @@ public class PendingOrderEntity {
         return userName;
     }
 
+    public String getInstId() {
+        return instId;
+    }
+
     public String getBudgetReservationId() {
         return budgetReservationId;
     }

@@ -17,7 +17,6 @@ import {
 import { useState, type ReactNode } from 'react';
 import { useGetIdentity, useLogout } from 'react-admin';
 import { NavLink, useLocation, useNavigate } from 'react-router-dom';
-import { getAuthRole } from './api/auth';
 import { BrandMark } from './components/BrandMark';
 import { LanguageSwitch } from './components/LanguageSwitch';
 import { RuntimeStatusBar } from './components/RuntimeStatusBar';
@@ -30,7 +29,6 @@ const trade = [
   { to: '/agents', label: '我的 Agent', icon: Bot },
   { to: '/contractCandidates', label: 'OKX合约', icon: CandlestickChart },
   { to: '/positions', label: '当前持仓', icon: Wallet },
-  { to: '/pendingOrders', label: '待确认订单', icon: ListChecks },
   { to: '/currentOkxOrders', label: '当前委托/保护单', icon: Timer },
 ];
 
@@ -88,7 +86,7 @@ function NavGroups({ onNavigate }: { onNavigate?: () => void }) {
       <p className="mb-1.5 mt-[18px] px-2 text-[12px] font-medium leading-4 text-muted">{t('复盘')}</p>
       {review.map((item) => <NavItem key={item.to} {...item} onClick={onNavigate} />)}
       <p className="mb-1.5 mt-[18px] px-2 text-[12px] font-medium leading-4 text-muted">{t('系统')}</p>
-      {system.filter((item) => item.to !== '/system-control' || getAuthRole() === 'ADMIN').map((item) => <NavItem key={item.to} {...item} onClick={onNavigate} />)}
+      {system.map((item) => <NavItem key={item.to} {...item} onClick={onNavigate} />)}
     </nav>
   );
 }
@@ -173,7 +171,7 @@ function MobileNav() {
           <button type="button" className="absolute inset-0 bg-[var(--overlay)]" aria-label={t('关闭')} onClick={() => setMore(false)} />
           <div className="absolute inset-x-0 bottom-0 max-h-[80dvh] overflow-auto rounded-t-2xl bg-raised px-2 pb-[calc(16px+env(safe-area-inset-bottom))] pt-3">
             <p className="px-3 pb-2 text-sm font-semibold">{t('更多功能')}</p>
-            {moreItems.filter(([, path]) => path !== '/system-control' || getAuthRole() === 'ADMIN').map(([label, path]) => (
+            {moreItems.map(([label, path]) => (
               <button key={path} type="button" className={cn('flex h-11 w-full items-center rounded-lg px-3 text-left text-[14px]', location.pathname === path && 'bg-accent-soft text-accent-ink')} onClick={() => { setMore(false); navigate(path); }}>
                 {t(label)}
               </button>

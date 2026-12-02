@@ -3,6 +3,7 @@ package com.example.quant.agent.scan;
 import com.example.quant.crypto.filter.FilterFunnel;
 import com.example.quant.crypto.filter.FilterOutcome;
 import com.example.quant.crypto.provider.DataQuality;
+import java.math.BigDecimal;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
@@ -40,8 +41,32 @@ public record ScanDiagnostics(
         int deepTargetLimit,
         int signalPassedCount,
         int tradeGatePassedCount,
-        int finalRankPassedCount
+        int finalRankPassedCount,
+        int scoredCount,
+        Map<String, BigDecimal> scoreDistribution,
+        Map<String, BigDecimal> factorAverages,
+        Map<String, Integer> rejectReasonCounts
 ) {
+    /** 11 参向后兼容构造器。 */
+    public ScanDiagnostics(
+            int universeTickers,
+            Map<String, DataQuality> providerStatus,
+            FilterFunnel funnel,
+            int passedCount,
+            int rejectedCount,
+            int deepAnalysisTargetCount,
+            int deepAnalysisCompletedCount,
+            int deepTargetLimit,
+            int signalPassedCount,
+            int tradeGatePassedCount,
+            int finalRankPassedCount
+    ) {
+        this(universeTickers, providerStatus, funnel, passedCount, rejectedCount,
+                deepAnalysisTargetCount, deepAnalysisCompletedCount, deepTargetLimit,
+                signalPassedCount, tradeGatePassedCount, finalRankPassedCount,
+                deepAnalysisCompletedCount, Map.of(), Map.of(), Map.of());
+    }
+
     /** V1 path：3 个 V2 字段固定为 0。 */
     public static ScanDiagnostics fromV1(FilterOutcome outcome, int universeTickers,
                                           Map<String, DataQuality> providerStatus,
@@ -55,7 +80,8 @@ public record ScanDiagnostics(
                 deepAnalysisTargetCount,
                 deepAnalysisTargetCount,
                 deepAnalysisTargetCount,
-                0, 0, 0
+                0, 0, 0,
+                deepAnalysisTargetCount, Map.of(), Map.of(), Map.of()
         );
     }
 
@@ -84,10 +110,29 @@ public record ScanDiagnostics(
                                           int signalPassedCount,
                                           int tradeGatePassedCount,
                                           int finalRankPassedCount) {
+        return fromV2(outcome, universeTickers, providerStatus, deepAnalysisTargetCount,
+                deepAnalysisCompletedCount, deepTargetLimit, signalPassedCount,
+                tradeGatePassedCount, finalRankPassedCount, deepAnalysisCompletedCount,
+                Map.of(), Map.of(), Map.of());
+    }
+
+    public static ScanDiagnostics fromV2(FilterOutcome outcome, int universeTickers,
+                                          Map<String, DataQuality> providerStatus,
+                                          int deepAnalysisTargetCount,
+                                          int deepAnalysisCompletedCount,
+                                          int deepTargetLimit,
+                                          int signalPassedCount,
+                                          int tradeGatePassedCount,
+                                          int finalRankPassedCount,
+                                          int scoredCount,
+                                          Map<String, BigDecimal> scoreDistribution,
+                                          Map<String, BigDecimal> factorAverages,
+                                          Map<String, Integer> rejectReasonCounts) {
         if (outcome != null) {
             FilterFunnel funnel = outcome.funnel();
             funnel.recordStage("universe_tickers", universeTickers);
             funnel.recordStage("after_deep_analysis", deepAnalysisCompletedCount);
+            funnel.recordStage("after_scoring", scoredCount);
             funnel.recordStage("after_signal", signalPassedCount);
             funnel.recordStage("after_trade_gate", tradeGatePassedCount);
             funnel.recordStage("after_final_rank", finalRankPassedCount);
@@ -103,7 +148,11 @@ public record ScanDiagnostics(
                 deepTargetLimit,
                 signalPassedCount,
                 tradeGatePassedCount,
-                finalRankPassedCount
+                finalRankPassedCount,
+                scoredCount,
+                scoreDistribution == null ? Map.of() : Map.copyOf(scoreDistribution),
+                factorAverages == null ? Map.of() : Map.copyOf(factorAverages),
+                rejectReasonCounts == null ? Map.of() : Map.copyOf(rejectReasonCounts)
         );
     }
 
@@ -115,11 +164,15 @@ public record ScanDiagnostics(
         map.put("deepAnalysisTargetCount", deepAnalysisTargetCount);
         map.put("deepAnalysisCompletedCount", deepAnalysisCompletedCount);
         map.put("deepTargetLimit", deepTargetLimit);
+        map.put("scoredCount", scoredCount);
         map.put("signalPassedCount", signalPassedCount);
         map.put("tradeGatePassedCount", tradeGatePassedCount);
         map.put("finalRankPassedCount", finalRankPassedCount);
         map.put("providerStatus", providerStatus);
         map.put("funnel", funnel.stages());
+        map.put("scoreDistribution", scoreDistribution);
+        map.put("factorAverages", factorAverages);
+        map.put("rejectReasonCounts", rejectReasonCounts);
         return map;
     }
 }

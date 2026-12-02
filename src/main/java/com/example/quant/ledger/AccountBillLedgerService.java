@@ -6,6 +6,9 @@ import com.example.quant.crypto.OkxRestClient;
 import com.fasterxml.jackson.databind.JsonNode;
 import java.math.BigDecimal;
 import java.time.Instant;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
@@ -14,6 +17,7 @@ import org.springframework.stereotype.Service;
 public class AccountBillLedgerService {
     private final OkxRestClient restClient;
     private final AccountBillRepository repository;
+    private final ConcurrentHashMap<String, Object> ownerLocks = new ConcurrentHashMap<>();
     private AccountLedgerSyncStateRepository syncStates;
 
     public AccountBillLedgerService(OkxRestClient restClient, AccountBillRepository repository) {
@@ -28,16 +32,25 @@ public class AccountBillLedgerService {
 
     public SyncResult syncRecent() {
         String owner = AuthUserContext.currentUsername().orElse(OkxCredentialStore.SYSTEM_USER);
+        Object lock = ownerLocks.computeIfAbsent(owner, k -> new Object());
+        synchronized (lock) {
+            return syncRecentLocked(owner);
+        }
+    }
+
+    private SyncResult syncRecentLocked(String owner) {
         int saved = 0;
         try {
             JsonNode data = restClient.privateGet("/api/v5/account/bills-archive?instType=SWAP&limit=100").path("data");
             if (!data.isArray()) {
                 throw new IllegalStateException("OKX_BILLS_DATA_INVALID");
             }
+            Set<String> seenBillIds = new HashSet<>();
             for (JsonNode item : data) {
                 String billId = text(item, "billId");
                 Instant billTime = time(text(item, "ts"));
                 if (billId.isBlank() || billTime == null
+                        || !seenBillIds.add(billId)
                         || repository.findByUserNameAndBillId(owner, billId).isPresent()) {
                     continue;
                 }

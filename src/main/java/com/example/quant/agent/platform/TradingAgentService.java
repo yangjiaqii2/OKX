@@ -9,6 +9,7 @@ import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -29,6 +30,36 @@ public class TradingAgentService {
     private final UserLlmProfileService llmProfileService;
     private final OkxCredentialStore okxCredentialStore;
     private final ObjectMapper objectMapper;
+    private AgentSymbolBindingService bindingService;
+    private ExitPolicyResolver exitPolicies = new ExitPolicyResolver();
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void configureExitPolicies(ExitPolicyResolver exitPolicies) {
+        this.exitPolicies = exitPolicies;
+    }
+
+    private TradingAgentView toView(TradingAgentEntity entity) {
+        return TradingAgentView.from(entity, exitPolicies);
+    }
+
+    public ExitPolicyResolver.Resolved exitPolicyDefaults(String symbol) {
+        return exitPolicies.describe(Map.of(), normalizeSingleSymbol(symbol));
+    }
+
+    public ExitCostMigrationReport exitCostReportForCurrentUser() {
+        String owner = AuthUserContext.currentUsername()
+                .orElseThrow(() -> new IllegalStateException("Authenticated account required"));
+        var agents = agentRepository.findByUserNameOrderByUpdatedAtDesc(owner);
+        return ExitCostMigrationReport.forAgents(agents, exitPolicies);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    private SingleSymbolManualClose singleSymbolManualClose;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void configureBindingService(AgentSymbolBindingService bindingService) {
+        this.bindingService = bindingService;
+    }
 
     public TradingAgentService(
             TradingAgentRepository agentRepository,
@@ -58,13 +89,13 @@ public class TradingAgentService {
     @Transactional(readOnly = true)
     public List<TradingAgentView> listForUser(String username) {
         return agentRepository.findByUserNameOrderByUpdatedAtDesc(normalizeUsername(username)).stream()
-                .map(TradingAgentView::from)
+                .map(this::toView)
                 .toList();
     }
 
     @Transactional(readOnly = true)
     public TradingAgentView getForCurrentUser(Long id) {
-        return TradingAgentView.from(requireOwned(currentUsername(), id));
+        return toView(requireOwned(currentUsername(), id));
     }
 
     @Transactional
@@ -79,36 +110,37 @@ public class TradingAgentService {
         }
         String owner = normalizeUsername(username);
         String name = requireText(request.name(), "Agent 名称不能为空", 128);
-        TradingAgentTemplate template = TradingAgentTemplate.parse(request.templateCode());
+        boolean hasExplicitTemplate = request.templateCode() != null && !request.templateCode().isBlank();
+        TradingAgentTemplate template = hasExplicitTemplate
+                ? TradingAgentTemplate.parse(request.templateCode())
+                : TradingAgentTemplate.TREND_BALANCED;
+        String effectiveTemplateCode = hasExplicitTemplate ? template.name() : "SINGLE_SYMBOL_REALTIME";
         TradingAgentRunMode runMode = parseRunMode(request.runMode());
-        TradingAgentDirection direction = parseDirection(request.directionPreference(), template.defaultDirection());
+        TradingAgentDirection direction = parseDirection(request.directionPreference(), TradingAgentDirection.BOTH);
 
-        BigDecimal budget = request.allocatedBudgetUsdt() != null ? request.allocatedBudgetUsdt() : template.defaultBudgetUsdt();
+        BigDecimal budget = request.allocatedBudgetUsdt() != null ? request.allocatedBudgetUsdt() : new BigDecimal("50");
         if (budget.compareTo(PLATFORM_MIN_BUDGET_USDT) < 0) {
-            throw new IllegalArgumentException("分配预算不能低于 10 USDT");
+            throw new IllegalArgumentException("固定保证金不能低于 10 USDT");
         }
-        int maxPositions = clamp(
-                request.maxOpenPositions() != null ? request.maxOpenPositions() : template.defaultMaxOpenPositions(),
+        String singleSymbol = normalizeSingleSymbol(request.symbol());
+        int maxPositions = singleSymbol != null ? 1 : clamp(
+                request.maxOpenPositions() != null ? request.maxOpenPositions() : 1,
                 1, PLATFORM_HARD_MAX_POSITIONS
         );
         int maxLeverage = clamp(
-                request.maxLeverage() != null ? request.maxLeverage() : template.defaultMaxLeverage(),
+                request.maxLeverage() != null ? request.maxLeverage() : 5,
                 1, PLATFORM_HARD_MAX_LEVERAGE
         );
         int minTotalScore = clamp(
-                request.minTotalScore() != null ? request.minTotalScore() : template.defaultMinTotalScore(),
+                request.minTotalScore() != null ? request.minTotalScore() : 60,
                 40, 95
         );
         int minFinalRankScore = clamp(
-                request.minFinalRankScore() != null ? request.minFinalRankScore() : template.defaultMinFinalRankScore(),
+                request.minFinalRankScore() != null ? request.minFinalRankScore() : 60,
                 40, 95
         );
-        BigDecimal maxSingleLoss = clampDecimal(
-                request.maxSingleLossPct() != null ? request.maxSingleLossPct() : template.defaultMaxSingleLossPct(),
-                new BigDecimal("0.2"), PLATFORM_HARD_MAX_SINGLE_LOSS_PCT
-        );
         BigDecimal maxDailyLoss = clampDecimal(
-                request.maxDailyLossPct() != null ? request.maxDailyLossPct() : template.defaultMaxDailyLossPct(),
+                request.maxDailyLossPct() != null ? request.maxDailyLossPct() : new BigDecimal("4.0"),
                 new BigDecimal("0.5"), PLATFORM_HARD_MAX_DAILY_LOSS_PCT
         );
 
@@ -120,6 +152,11 @@ public class TradingAgentService {
         TradingAgentEntity entity;
         if (request.id() != null) {
             entity = requireOwned(owner, request.id());
+            if (entity.getActivePositionSide() != null || entity.getPendingEntryJson() != null) {
+                if (entity.getRunMode() != runMode || !java.util.Objects.equals(entity.getActiveSymbol(), singleSymbol)) {
+                    throw new IllegalArgumentException("持仓或开仓委托处理中，暂不能更改绑定合约和运行模式");
+                }
+            }
             entity.setVersionNo(entity.getVersionNo() + 1);
         } else {
             if (agentRepository.countByUserName(owner) >= MAX_AGENTS_PER_USER) {
@@ -133,7 +170,7 @@ public class TradingAgentService {
         }
 
         entity.setName(name);
-        entity.setTemplateCode(template.name());
+        entity.setTemplateCode(effectiveTemplateCode);
         entity.setRunMode(runMode);
         entity.setLlmProfileId(request.llmProfileId());
         entity.setAllocatedBudgetUsdt(budget);
@@ -141,22 +178,61 @@ public class TradingAgentService {
         entity.setMaxLeverage(maxLeverage);
         entity.setMinTotalScore(minTotalScore);
         entity.setMinFinalRankScore(minFinalRankScore);
-        entity.setMaxSingleLossPct(maxSingleLoss);
+        if (request.maxSingleLossPct() != null) {
+            entity.setMaxSingleLossPct(singleLossPercentage(request.maxSingleLossPct(), singleSymbol != null));
+        }
         entity.setMaxDailyLossPct(maxDailyLoss);
         entity.setDirectionPreference(direction);
-        entity.setSymbolWhitelist(normalizeSymbolList(request.symbolWhitelist()));
+        if (request.entryDirection() != null) entity.setEntryDirection(request.entryDirection());
+        entity.setSymbolWhitelist(singleSymbol != null ? singleSymbol : normalizeSymbolList(request.symbolWhitelist()));
         entity.setSymbolBlacklist(normalizeSymbolList(request.symbolBlacklist()));
         String prompt = request.systemPrompt() == null || request.systemPrompt().isBlank()
-                ? template.defaultSystemPrompt()
+                ? (hasExplicitTemplate ? template.defaultSystemPrompt() : "")
                 : request.systemPrompt().trim();
         entity.setSystemPrompt(prompt);
         entity.setToolCallingEnabled(request.toolCallingEnabled() == null || request.toolCallingEnabled());
         entity.setEvalIntervalMinutes(clamp(
-                request.evalIntervalMinutes() != null ? request.evalIntervalMinutes() : 5, 1, 1440
+                request.evalIntervalMinutes() != null ? request.evalIntervalMinutes() : 1, 1, 1440
         ));
+        if (singleSymbol != null) {
+            if (request.exitPolicyOverrides() != null) {
+                exitPolicies.setOverrides(entity, singleSymbol, request.exitPolicyOverrides());
+            } else if (request.slPct() != null && request.slPct().signum() > 0 && runMode == TradingAgentRunMode.AUTO) {
+                exitPolicies.setLegacyRisk(entity, singleSymbol, request.slPct());
+            } else if (runMode == TradingAgentRunMode.AUTO) {
+                exitPolicies.describe(entity, singleSymbol);
+            }
+            entity.setMode(TradingAgentMode.SINGLE_SYMBOL);
+            entity.setSymbol(singleSymbol);
+            entity.setActiveSymbol(singleSymbol);
+            entity.setBoundAt(entity.getBoundAt() == null ? now : entity.getBoundAt());
+            entity.setBindExpiresAt(null); // 实时常驻，不设过期时间
+            entity.setBindSource("AGENT_FORM");
+            entity.setCooldownSeconds(0);
+            entity.setExitOnly(false);
+            entity.setTpPct(request.tpPct() != null && request.tpPct().signum() > 0
+                    ? request.tpPct() : (entity.getTpPct() != null ? entity.getTpPct() : new BigDecimal("0.80")));
+            entity.setSlPct(request.slPct() != null && request.slPct().signum() > 0
+                    ? request.slPct() : (entity.getSlPct() != null ? entity.getSlPct() : new BigDecimal("0.40")));
+        }
         entity.setUpdatedAt(now);
 
-        return TradingAgentView.from(agentRepository.save(entity));
+        TradingAgentEntity saved = agentRepository.save(entity);
+        if (bindingService != null && saved.getMode() == TradingAgentMode.SINGLE_SYMBOL) {
+            bindingService.notifyBindingsChanged();
+        }
+        return toView(saved);
+    }
+
+    private static String normalizeSingleSymbol(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        String sym = raw.trim().toUpperCase();
+        if (!sym.contains("-")) {
+            sym = sym + "-USDT-SWAP";
+        }
+        return sym;
     }
 
     @Transactional
@@ -168,16 +244,46 @@ public class TradingAgentService {
     public TradingAgentView startForUser(String username, Long id) {
         String owner = normalizeUsername(username);
         TradingAgentEntity entity = requireOwned(owner, id);
-        if (llmProfileService.resolveRuntimeConfig(owner, entity.getLlmProfileId()).isEmpty()) {
+        boolean isSingleSymbol = entity.getMode() == TradingAgentMode.SINGLE_SYMBOL;
+        if (!isSingleSymbol && llmProfileService.resolveRuntimeConfig(owner, entity.getLlmProfileId()).isEmpty()) {
             throw new IllegalArgumentException("请先在「大模型 API」页面配置并启用你自己的 API Key，再启动 Agent");
         }
         if (entity.getRunMode() != TradingAgentRunMode.PAPER && okxCredentialStore.findActive(owner).isEmpty()) {
             throw new IllegalArgumentException("非 PAPER 模拟模式需先在「账号绑定」页面绑定你自己的 OKX 密钥");
         }
+        if (isSingleSymbol && entity.currentEquityUsdt().signum() <= 0) {
+            throw new IllegalArgumentException("当前剩余保证金已耗尽，请调整保证金后再启动");
+        }
+        Instant now = Instant.now();
+        if (isSingleSymbol) {
+            if (entity.isExitOnly()) throw new IllegalArgumentException("当前 Agent 正在处理退出，请等待平仓及委托对账");
+            if (entity.getActiveSymbol() == null || entity.getActiveSymbol().isBlank()) {
+                String symbol = entity.getSymbol();
+                if (!"AGENT_FORM".equals(entity.getBindSource()) || symbol == null || symbol.isBlank()) {
+                    throw new IllegalArgumentException("请先绑定合约再启动 Agent");
+                }
+                if (entity.getActivePositionSide() != null || entity.getPendingEntryJson() != null) {
+                    throw new IllegalArgumentException("历史持仓或委托仍待核对，请先完成对账");
+                }
+                if (agentRepository.findByUserNameAndActiveSymbol(owner, symbol).isPresent()) {
+                    throw new IllegalArgumentException("该合约已绑定其他 Agent");
+                }
+                entity.setActiveSymbol(symbol);
+                entity.setBoundAt(now);
+            }
+        }
         entity.setStatus(TradingAgentStatus.RUNNING);
         entity.setLastErrorCode(null);
-        entity.setUpdatedAt(Instant.now());
-        return TradingAgentView.from(agentRepository.save(entity));
+        entity.setStartedAt(now);
+        if (isSingleSymbol && (entity.getActivePositionSide() == null || entity.getActivePositionSide().isBlank())) {
+            entity.setNextTradeAt(now.plusSeconds(60)); // 启动后 1 分钟准时开首单
+        }
+        entity.setUpdatedAt(now);
+        TradingAgentEntity saved = agentRepository.save(entity);
+        if (bindingService != null && isSingleSymbol) {
+            bindingService.notifyBindingsChanged();
+        }
+        return toView(saved);
     }
 
     @Transactional
@@ -191,18 +297,51 @@ public class TradingAgentService {
         TradingAgentEntity entity = requireOwned(owner, id);
         entity.setStatus(TradingAgentStatus.PAUSED);
         entity.setUpdatedAt(Instant.now());
-        return TradingAgentView.from(agentRepository.save(entity));
+        return toView(agentRepository.save(entity));
     }
 
-    @Transactional
     public void deleteForCurrentUser(Long id) {
         deleteForUser(currentUsername(), id);
     }
 
-    @Transactional
     public void deleteForUser(String username, Long id) {
-        TradingAgentEntity entity = requireOwned(normalizeUsername(username), id);
+        String owner = normalizeUsername(username);
+        TradingAgentEntity initial = requireOwned(owner, id);
+        if (initial.getMode() == TradingAgentMode.SINGLE_SYMBOL && initial.getRunMode() == TradingAgentRunMode.AUTO) {
+            if (singleSymbolManualClose == null) throw new IllegalStateException("交易所持仓核验服务不可用");
+            singleSymbolManualClose.withAccount(owner, () -> {
+                TradingAgentEntity current = requireOwned(owner, id);
+                boolean pendingSettlement = singleSymbolManualClose.verifyDeletion(current);
+                if (pendingSettlement) {
+                    Instant now = Instant.now();
+                    current.setArchivedAt(now);
+                    current.setUpdatedAt(now);
+                    current.setStatus(TradingAgentStatus.PAUSED);
+                    current.setActiveSymbol(null);
+                    agentRepository.saveAndFlush(current);
+                    if (bindingService != null) bindingService.notifyBindingsChanged();
+                } else {
+                    deleteAgent(current);
+                }
+                return true;
+            });
+            return;
+        }
+        deleteAgent(initial);
+    }
+
+    private void deleteAgent(TradingAgentEntity entity) {
+        if (entity.getActivePositionSide() != null && !entity.getActivePositionSide().isBlank()) {
+            throw new IllegalArgumentException("该 Agent 当前仍有活跃持仓(" + entity.getActiveSymbol()
+                    + " " + entity.getActivePositionSide() + ")，请先在「当前持仓」平仓后再删除");
+        }
+        if (entity.getPendingEntryJson() != null) {
+            throw new IllegalArgumentException("仍有待对账的开仓委托");
+        }
         agentRepository.delete(entity);
+        if (bindingService != null && entity.getMode() == TradingAgentMode.SINGLE_SYMBOL) {
+            bindingService.notifyBindingsChanged();
+        }
     }
 
     @Transactional(readOnly = true)
@@ -210,7 +349,7 @@ public class TradingAgentService {
             boolean emergencyStopped,
             List<com.example.quant.crypto.UserPrivateWebSocketPool.UserWsStatus> wsSessions
     ) {
-        List<TradingAgentEntity> all = agentRepository.findAll();
+        List<TradingAgentEntity> all = agentRepository.findByArchivedAtIsNull();
         int running = (int) all.stream().filter(a -> a.getStatus() == TradingAgentStatus.RUNNING).count();
         int activeUsers = (int) all.stream()
                 .filter(a -> a.getStatus() == TradingAgentStatus.RUNNING)
@@ -338,6 +477,16 @@ public class TradingAgentService {
 
     private static int clamp(int value, int min, int max) {
         return Math.max(min, Math.min(max, value));
+    }
+
+    private static BigDecimal singleLossPercentage(BigDecimal value, boolean fixedSymbol) {
+        BigDecimal minimum = new BigDecimal("0.2");
+        if (!fixedSymbol) return clampDecimal(value, minimum, PLATFORM_HARD_MAX_SINGLE_LOSS_PCT);
+        if (value.compareTo(minimum) < 0 || value.compareTo(BigDecimal.valueOf(100)) > 0
+                || value.stripTrailingZeros().scale() > 3) {
+            throw new IllegalArgumentException("单笔可承受亏损上限须为 0.2% 至 100%，最多三位小数");
+        }
+        return value;
     }
 
     private static BigDecimal clampDecimal(BigDecimal value, BigDecimal min, BigDecimal max) {

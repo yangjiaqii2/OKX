@@ -68,7 +68,9 @@ public class ExposureReductionGuard {
         if (!expectedMode.equalsIgnoreCase(position.mode())) {
             reject("TRADING_MODE_MISMATCH");
         }
-        if (!"MANAGED".equalsIgnoreCase(position.ownership())) {
+        boolean manualClose = context.operationType() == TradingOperationType.CLOSE_POSITION
+                && "MANUAL_CLOSE".equals(context.tradePlanId());
+        if (!manualClose && !"MANAGED".equalsIgnoreCase(position.ownership())) {
             reject("POSITION_OWNERSHIP_UNCONFIRMED");
         }
         String requestedMarginMode = text(payload, "tdMode");
@@ -110,8 +112,10 @@ public class ExposureReductionGuard {
             throw new IllegalStateException("POSITION_SNAPSHOT_UNAVAILABLE: " + compact(ex.getMessage()), ex);
         }
         String requestedPosSide = normalizedPosSide(text(payload, "posSide"));
+        String requestedMargin = payload.getOrDefault("tdMode",text(payload,"mgnMode"));
         return positions.stream()
                 .filter(item -> instId.equalsIgnoreCase(item.instId()))
+                .filter(item -> !hasText(requestedMargin) || requestedMargin.equalsIgnoreCase(item.marginMode()))
                 .filter(item -> positionSideMatches(requestedPosSide, item.posSide()))
                 .filter(item -> decimal(item.size()).signum() != 0)
                 .findFirst()

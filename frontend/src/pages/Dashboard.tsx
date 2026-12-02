@@ -2,6 +2,9 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useNotify } from 'react-admin';
 import { Link } from 'react-router-dom';
 import { quantApi } from '../api/quantApi';
+import { quantFetch } from '../api/http';
+import { CalendarDays } from 'lucide-react';
+import { SettledProfitCalendar, type SettledProfit } from '../components/SettledProfitCalendar';
 import { ClosePositionDialog, useClosePosition } from '../components/ClosePositionDialog';
 import { PageHeader, PageShell } from '../components/PageShell';
 import { PanelState } from '../components/PanelState';
@@ -18,6 +21,8 @@ type DashboardState = {
   risk?: Record<string, unknown>;
   account?: Record<string, unknown>;
   profit?: Record<string, unknown>;
+  settled?: SettledProfit;
+  settledError?: string;
   contracts?: Record<string, unknown>[];
   orders?: Record<string, unknown>[];
   positions?: Record<string, unknown>[];
@@ -36,6 +41,7 @@ export function Dashboard() {
   useLanguage();
   const notify = useNotify();
   const [loading, setLoading] = useState(true);
+  const [calendarOpen, setCalendarOpen] = useState(false);
   const [assetCurrency, setAssetCurrency] = useState<'USDT' | 'RMB'>('USDT');
   const [state, setState] = useState<DashboardState>({});
 
@@ -48,7 +54,7 @@ export function Dashboard() {
     loadRunning.current = true;
     if (source === 'manual') setRefreshing(true);
     try {
-      const [riskResult, accountResult, profitResult, contractResult, orderResult, fxRateResult, positionResult, bindingResult, llmStatusResult] = await Promise.allSettled([
+      const [riskResult, accountResult, profitResult, contractResult, orderResult, fxRateResult, positionResult, bindingResult, llmStatusResult, settledResult] = await Promise.allSettled([
         quantApi.riskStatus(),
         quantApi.accountSummary(),
         quantApi.autoTradeProfitSummary(),
@@ -58,6 +64,7 @@ export function Dashboard() {
         quantApi.positions(),
         quantApi.accountBindingStatus(),
         quantApi.llmProfileStatus(),
+        quantFetch<SettledProfit>('/auto-trade/profit/settled'),
       ]);
       const positionData = positionResult.status === 'fulfilled' ? positionResult.value : undefined;
       const positions = Array.isArray(positionData) ? openPositions(positionData) : undefined;
@@ -81,6 +88,8 @@ export function Dashboard() {
       setState((previous) => ({
         risk: riskResult.status === 'fulfilled' ? riskResult.value as Record<string, unknown> : previous.risk,
         account: accountResult.status === 'fulfilled' ? accountResult.value as Record<string, unknown> : previous.account,
+        settled: settledResult.status === 'fulfilled' ? settledResult.value : previous.settled,
+        settledError: settledResult.status === 'rejected' ? t('系统已结算盈亏刷新失败') : undefined,
         profit: profitResult.status === 'fulfilled' ? profitResult.value as Record<string, unknown> : previous.profit,
         fxRate: fxRateResult.status === 'fulfilled' ? fxRate : previous.fxRate,
         contracts: contractResult.status === 'fulfilled' && Array.isArray(contractResult.value) ? contractResult.value : previous.contracts,
@@ -147,8 +156,9 @@ export function Dashboard() {
   const topContracts = state.contracts?.slice(0, 4) ?? [];
   const fxRateAvailable = Number.isFinite(Number(state.fxRate?.rate)) && Number(state.fxRate?.rate) > 0;
   const formatAsset = (value: unknown) => formatAssetMoney(value, assetCurrency, state.fxRate);
-  const unrealizedPnl = state.profit?.unrealizedPnlUsdt;
-  const realizedPnl = state.profit?.realizedPnlUsdt;
+  const formatSettled = (amount: number) => assetCurrency === 'RMB'
+    ? formatAsset(amount) : `$${formatNumber(amount, 12)}`;
+  const settled = state.settled;
   const risk = state.risk ?? {};
 
   return (
@@ -232,35 +242,28 @@ export function Dashboard() {
             {state.fxRate?.updatedAt ? `${t('，更新时间 ')}${String(state.fxRate.updatedAt)}` : ''}
           </Alert>
         ) : null}
-        {state.profit?.message ? <Alert severity="info">{String(state.profit.message)}</Alert> : null}
+        {state.settledError ? <Alert severity="warning">{state.settledError}</Alert> : null}
+        {settled && settled.awaitingSettlement > 0 ? <Alert severity="info">{t('有 {count} 笔已平仓交易等待净盈亏对账。', { count: settled.awaitingSettlement })}</Alert> : null}
         <TradingStatusStrip risk={risk} account={state.account ?? {}} pendingCount={pendingCount ?? null} />
       </div>
 
-      <div className="mt-7">
-        <div className="grid grid-cols-2 gap-x-6 gap-y-2 sm:grid-cols-3 xl:grid-cols-[1.35fr_1fr_1fr_1fr_1.2fr_0.62fr]">
-          <Label>{t('账户总权益')}</Label>
-          <Label>{t('可用余额')}</Label>
-          <Label>{t('今日已实现')}</Label>
-          <Label>{t('未实现盈亏')}</Label>
-          <Label>{t('已实现净收益')}</Label>
-          <Label>{t('当前持仓')}</Label>
-        </div>
-        <div className="mt-2 grid grid-cols-2 items-baseline gap-x-6 gap-y-3 sm:grid-cols-3 xl:grid-cols-[1.35fr_1fr_1fr_1fr_1.2fr_0.62fr]">
-          <Figure lead>{balanceAvailable ? formatAsset(state.account?.equity) : t('不可用')}</Figure>
-          <Figure>{balanceAvailable && availableBalance != null ? formatAsset(availableBalance) : t('不可用')}</Figure>
-          <Figure tone={toneOf(state.profit?.todayRealizedPnlUsdt)}>{state.profit?.todayRealizedPnlUsdt == null ? t('不可用') : formatAsset(state.profit.todayRealizedPnlUsdt)}</Figure>
-          <Figure tone={toneOf(unrealizedPnl)}>{unrealizedPnl == null ? t('不可用') : formatAsset(unrealizedPnl)}</Figure>
-          <Figure tone={toneOf(realizedPnl)}>{realizedPnl == null ? t('不可用') : formatAsset(realizedPnl)}</Figure>
-          <Figure>{positionCount ?? t('不可用')}</Figure>
-        </div>
+      <div className="mt-7 grid grid-cols-2 gap-x-6 gap-y-4 sm:grid-cols-3 xl:grid-cols-[1.35fr_1fr_1fr_1.2fr_0.62fr]">
+        <div><Label>{t('账户总权益')}</Label><Figure lead>{balanceAvailable ? formatAsset(state.account?.equity) : t('不可用')}</Figure></div>
+        <div><Label>{t('可用余额')}</Label><Figure>{balanceAvailable && availableBalance != null ? formatAsset(availableBalance) : t('不可用')}</Figure></div>
+        <div><Label>{t('今日盈亏')}</Label><Figure tone={toneOf(settled?.todayNetUsdt)}>{settled ? formatSettled(settled.todayNetUsdt) : t('不可用')}</Figure></div>
+        <button type="button" className="group w-fit text-left" disabled={!settled} aria-haspopup="dialog" onClick={() => setCalendarOpen(true)}>
+          <span className="flex items-center gap-1 text-xs font-medium text-muted group-hover:text-accent-ink">{t('总盈亏')} <CalendarDays size={13} aria-hidden /></span>
+          <Figure tone={toneOf(settled?.totalNetUsdt)}>{settled ? formatSettled(settled.totalNetUsdt) : t('不可用')}</Figure>
+        </button>
+        <div><Label>{t('当前持仓')}</Label><Figure>{positionCount ?? t('不可用')}</Figure></div>
       </div>
+      {calendarOpen && settled ? <SettledProfitCalendar profit={settled} formatAmount={formatSettled} onClose={() => setCalendarOpen(false)} /> : null}
 
       <div className="mt-5 flex flex-wrap gap-x-5 gap-y-2 text-[13px] leading-5 text-muted">
         <span>{t('风控')} <b className={risk.passed === true ? 'text-up' : risk.passed === false ? 'text-down' : 'text-muted'}>{risk.passed === false ? t('未通过') : risk.passed === true ? t('通过') : t('未知')}</b></span>
         <span>{t('等级')} <b className="font-medium text-ink">{formatStatus(risk.riskLevel)}</b></span>
         <span>{t('建议杠杆')} <b className="font-medium text-ink">{formatLeverage(risk.adjustedLeverage)}</b></span>
         <span>{t('单笔亏损')} <b className="font-medium text-ink">{formatUSDT(risk.maxLossAmount)}</b></span>
-        <span>{t('待确认')} <b className="font-medium text-ink">{pendingCount ?? t('不可用')}</b></span>
         <span>{t('检查时间')} <b className="font-medium tabular-nums text-ink">{formatCheckTime(risk.createdAt)}</b></span>
       </div>
       {risk.rejectReason ? <Alert className="mt-3" severity={risk.passed === false ? 'error' : 'warning'}>{String(risk.rejectReason)}</Alert> : null}
@@ -271,7 +274,6 @@ export function Dashboard() {
         <Mini label={t('资金费')} value={formatAsset(state.profit?.fundingUsdt)} color={pnlColor(state.profit?.fundingUsdt)} />
         <Mini label={t('预算收益率')} value={formatPercent(state.profit?.budgetRoiPct)} />
         <Mini label={t('合约机会')} value={state.contracts ? String(state.contracts.length) : t('不可用')} />
-        <Mini label={t('自动交易净 PnL')} value={state.profit?.totalNetPnlUsdt == null ? t('不可用') : formatAsset(state.profit.totalNetPnlUsdt)} color={pnlColor(state.profit?.totalNetPnlUsdt)} />
       </div>
 
       <section className="mt-8 grid items-start gap-8 lg:grid-cols-[0.78fr_1.22fr]">

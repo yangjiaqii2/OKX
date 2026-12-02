@@ -13,6 +13,12 @@ import org.springframework.transaction.annotation.Transactional;
 public interface ClosePositionRecordRepository extends JpaRepository<ClosePositionRecordEntity, Long> {
     List<ClosePositionRecordEntity> findByUserNameOrderByCreatedAtDesc(String userName, Pageable pageable);
 
+    List<ClosePositionRecordEntity> findByUserNameAndInstIdAndStatusAndCreatedAtGreaterThanEqual(
+            String userName, String instId, String status, Instant createdAt);
+
+    @Query("select distinct r.userName from ClosePositionRecordEntity r where r.status in :statuses")
+    List<String> findOwnersWithStatusIn(@Param("statuses") List<String> statuses);
+
     long countByUserName(String userName);
 
     List<ClosePositionRecordEntity> findByStatus(String status);

@@ -50,16 +50,42 @@ public class NetProfitExitPolicy {
     }
 
     public FeeRates feeRates(String instId) {
+        return feeRates(instId, false);
+    }
+
+    public FeeRates feeRatesForBoundAccount(String instId) {
+        return feeRates(instId, true);
+    }
+
+    private FeeRates feeRates(String instId, boolean boundOnly) {
         JsonNode instrument = client.publicGet("/api/v5/public/instruments?instType=SWAP&instId="
                 + OkxRestClient.encode(instId)).path("data").path(0);
         String groupId = instrument.path("groupId").asText();
-        JsonNode fees = client.privateGet("/api/v5/account/trade-fee?instType=SWAP").path("data").path(0);
+        String path = "/api/v5/account/trade-fee?instType=SWAP";
+        JsonNode response;
+        if (boundOnly) {
+            String family = instrument.path("instFamily").asText();
+            if (!instId.equals(instrument.path("instId").asText()) || family.isBlank())
+                throw new IllegalStateException("SWAP_FEE_FAMILY_UNKNOWN");
+            response = client.privateGetForBoundAccount(path + "&instFamily=" + OkxRestClient.encode(family));
+        } else {
+            response = client.privateGet(path);
+        }
+        JsonNode fees = response.path("data").path(0);
+        if (boundOnly) {
+            long age = System.currentTimeMillis() - fees.path("ts").asLong(0);
+            if (!"0".equals(response.path("code").asText()) || !response.path("data").isArray()
+                    || response.path("data").size() != 1 || !"SWAP".equals(fees.path("instType").asText())
+                    || age < -2_000 || age > 60_000)
+                throw new IllegalStateException("SWAP_ACCOUNT_FEE_UNCONFIRMED");
+        }
         for (JsonNode group : fees.path("feeGroup")) {
             if (!groupId.isBlank() && groupId.equals(group.path("groupId").asText())) {
                 return new FeeRates(cost(group, "maker"), cost(group, "taker"));
             }
         }
         if (!fees.path("feeGroup").isEmpty()) throw new IllegalStateException("SWAP_FEE_GROUP_UNKNOWN");
+        if (boundOnly && !instId.endsWith("-USDT-SWAP")) throw new IllegalStateException("SWAP_FEE_GROUP_UNKNOWN");
         return new FeeRates(cost(fees, "makerU"), cost(fees, "takerU"));
     }
 

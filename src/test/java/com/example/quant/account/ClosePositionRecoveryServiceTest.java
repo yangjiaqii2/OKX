@@ -44,6 +44,38 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 
 class ClosePositionRecoveryServiceTest {
+    @Test
+    void fixedSymbolReceiptNeverUsesAnotherEnvironmentOrTheLegacyFlatSnapshot() {
+        var repository = mock(ClosePositionRecordRepository.class);
+        var snapshots = mock(PositionSnapshotService.class);
+        var orders = mock(OkxCurrentOrderService.class);
+        var service = new ClosePositionRecoveryService(repository, mock(TradeOrderRepository.class),
+                new PendingOrderService(120), new AutoTradeBudgetService(new AgentProperties()), snapshots);
+        service.configureCloseLedger(orders, mock(TradeFillLedgerService.class));
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "trading",
+                new com.example.quant.config.TradingProperties(com.example.quant.config.TradingMode.DEMO, false, 120, false));
+        var receipt = new ClosePositionRecordEntity();
+        receipt.setStatus("CLOSE_SUBMITTED");
+        receipt.setUserName("alice");
+        receipt.setInstId("BTC-USDT-SWAP");
+        receipt.setSingleSymbolAgentId(9L);
+        receipt.setCloseOrderId("9");
+        receipt.setCloseClOrdId("fixture9");
+        receipt.setFixedSymbolExchangeMode("LIVE");
+        when(repository.findByUserNameAndStatus("alice", "CLOSE_SUBMITTED")).thenReturn(List.of(receipt));
+        AuthUserContext.callAs("alice", () -> service.runOnce(Instant.now()));
+        verify(snapshots, never()).verifiedPositions();
+        receipt.setFixedSymbolExchangeMode("DEMO");
+        when(snapshots.verifiedPositions()).thenAnswer(call -> {
+            assertThat(AuthUserContext.requiresBoundOkxAccount()).isTrue();
+            throw new IllegalStateException("bound credentials unavailable");
+        });
+        AuthUserContext.callAs("alice", () -> service.runOnce(Instant.now()));
+        verify(snapshots).verifiedPositions();
+        verifyNoInteractions(orders);
+        assertThat(receipt.getStatus()).isEqualTo("CLOSE_SUBMITTED");
+    }
+
 
     @Test
     void winningExitPriceCanStillRecordAnAccountLossAfterBothFeesAndFunding() {

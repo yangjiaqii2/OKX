@@ -33,6 +33,12 @@ public class ContractAnalysisService {
     private volatile ScanContext activeScanContext;
     private ContractProperties contractProperties;
     private AgentProperties agentProperties = new AgentProperties();
+    private com.example.quant.observability.QuantObservabilityService observabilityService;
+
+    @Autowired(required = false)
+    void configureObservabilityService(com.example.quant.observability.QuantObservabilityService observabilityService) {
+        this.observabilityService = observabilityService;
+    }
 
     public ContractAnalysisService(
             OkxContractScanner scanner,
@@ -114,6 +120,16 @@ public class ContractAnalysisService {
             Map<String, V2SelectionScoreResult> v2Scores = status != ScanRunStatus.COMPLETED ? Map.of()
                     : outcome == null ? scanner.lastV2ScoreResults() : outcome.v2Scores();
             persistScanOutcome(report, scanned, startedAt, finishedAt, status, v2Scores);
+            if (observabilityService != null) {
+                List<ContractCandidate> overflow = outcome == null ? List.of() : outcome.reserveCandidates();
+                long durationMs = java.time.Duration.between(startedAt, finishedAt).toMillis();
+                observabilityService.recordScanFunnelAndSnapshot(
+                        report,
+                        status == ScanRunStatus.COMPLETED ? scanned : List.of(),
+                        status == ScanRunStatus.COMPLETED ? overflow : List.of(),
+                        v2Scores,
+                        durationMs);
+            }
             if (status == ScanRunStatus.COMPLETED) {
                 List<ContractCandidate> published = scanned == null
                         ? List.of()

@@ -16,6 +16,18 @@ public class ClosePositionRecordEntity {
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
 
+    @Column(name = "fixed_symbol_exchange_mode", length = 16)
+    private String fixedSymbolExchangeMode;
+
+    public String getFixedSymbolExchangeMode() { return fixedSymbolExchangeMode; }
+    public void setFixedSymbolExchangeMode(String value) { fixedSymbolExchangeMode = value; }
+
+    @Column(name = "single_symbol_agent_id")
+    private Long singleSymbolAgentId;
+
+    public Long getSingleSymbolAgentId() { return singleSymbolAgentId; }
+    public void setSingleSymbolAgentId(Long value) { singleSymbolAgentId = value; }
+
     @Column(name = "user_name", nullable = false, length = 128)
     private String userName;
 

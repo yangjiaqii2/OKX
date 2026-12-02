@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNotify } from 'react-admin';
+import { useNavigate } from 'react-router-dom';
 import { RefreshCw } from 'lucide-react';
 import { colors } from '../designTokens';
 import { quantApi } from '../api/quantApi';
@@ -7,22 +8,20 @@ import { ClosePositionButton, ClosePositionDialog, tradingModeLabel, useClosePos
 import { PageHeader, PageShell } from '../components/PageShell';
 import { PanelState } from '../components/PanelState';
 import { TradingStatusStrip } from '../components/TradingStatusStrip';
-import { ScrollableTable } from '../components/ScrollableTable';
 import { Alert } from '../components/ui/alert';
 import { Button } from '../components/ui/button';
 import { ConfirmDialog } from '../components/ui/confirm-dialog';
 import { Dialog, DialogContent } from '../components/ui/dialog';
 import { Input } from '../components/ui/field';
-import { TableBody, TableCell, TableHead, TableRow } from '../components/ui/table';
 import { openPositions, POLL_INTERVAL_MS, positionDirection } from '../displayData';
 import { positionKey } from '../components/PositionSnapshotTable';
 import { directionTone, formatAutoTradeReason, formatLeverage, formatNumber, formatPercent, formatPrice, formatSide, formatTrend, formatUSDT, formatVolume, pnlColor } from '../formatters';
 import { cn } from '../lib/cn';
 import { getLanguage, t, useLanguage } from '../i18n';
 
-type ContractCandidate = Record<string, unknown>;
+type ContractCandidate = Record<string, unknown> & { scoreBreakdown?: { liquidity?: number } | null };
 type PositionRow = Record<string, unknown>;
-type CandidateWithPosition = ContractCandidate & { positions: PositionRow[] };
+type CandidateWithPosition = ContractCandidate & { positions: PositionRow[]; rank: number };
 type Candle = { timestamp: string; open: number | string; high: number | string; low: number | string; close: number | string; volume: number | string };
 type LoadSection = 'contracts' | 'risk' | 'account' | 'orders' | 'positions' | 'selection';
 type PlanRequest = { candidate: ContractCandidate; recommended: boolean };
@@ -39,6 +38,7 @@ const candlePeriods = [
 export function ContractCandidateList() {
   useLanguage();
   const notify = useNotify();
+  const navigate = useNavigate();
   const [contracts, setContracts] = useState<ContractCandidate[]>([]);
   const [positions, setPositions] = useState<PositionRow[]>([]);
   const [risk, setRisk] = useState<Record<string, unknown>>();
@@ -196,8 +196,9 @@ export function ContractCandidateList() {
   }, []);
 
   const heldPositions = useMemo(() => openPositions(positions), [positions]);
-  const candidateContracts = useMemo<CandidateWithPosition[]>(() => contracts.map((contract) => ({
+  const candidateContracts = useMemo<CandidateWithPosition[]>(() => contracts.map((contract, index) => ({
     ...contract,
+    rank: index + 1,
     positions: heldPositions.filter((position) => position.instId === contract.instId),
   })), [contracts, heldPositions]);
 
@@ -265,67 +266,60 @@ export function ContractCandidateList() {
           <Stat label={t('最高分候选')} value={String(top?.instId ?? '--')} hint={`${formatTrend(top?.trendDirection)} ${formatNumber(top?.score, 0)}${t('分')}`} />
           <Stat label={t('持仓浮盈亏')} value={errors.positions && positions.length === 0 ? t('不可用') : formatUSDT(totalPnl)} color={pnlColor(totalPnl)} hint={t('OKX未实现盈亏')} />
         </div>
-        <Alert severity="info">{t('共享全市场量化扫描与硬风控准入池。你创建的个人交易 Agent 将使用各自绑定的大模型 API 独立评估并执行决策。')}</Alert>
+        <details className="rounded-lg border border-line bg-raised px-3 py-2 text-sm">
+          <summary className="cursor-pointer font-medium">{t('合约如何入选')}</summary>
+          <div className="mt-2 space-y-1 text-muted">
+            <p>{t('系统先检查市值、24 小时振幅和实时盘口，再按已有等待意图、成交额和轮换名额选择合约做深度分析。')}</p>
+            <p>{t('默认排序依次优先展示已有等待意图、当前可交易、等待触发和仅观察的合约。Agent 开仓前会独立检查交易条件。')} {t('同一档内按 V2 排名分 × 95% + 流动性原始分 × 5% 排序。')}</p>
+            <p>{t('流动性原始分满分 100，成交额占 40%，点差与深度组合占 30%，盘口深度占 30%。')}</p>
+          </div>
+        </details>
         <SectionError label={t('当前持仓')} message={errors.positions} />
         <SectionError label={t('合约机会')} message={errors.contracts} />
         {loading ? <PanelState loading /> : filtered.length === 0 ? (
-          errors.contracts ? null : <PanelState>{t('当前没有满足数据准入条件的合约候选。')}</PanelState>
+          errors.contracts ? null : <PanelState>{query.trim() && contracts.length ? t('没有匹配的合约') : t('当前没有满足数据准入条件的合约候选。')}</PanelState>
         ) : (
-          <ScrollableTable label={t('合约机会')}>
-            <TableHead>
-              <TableRow>
-                <TableCell>#</TableCell>
-                <TableCell>{t('合约')}</TableCell>
-                <TableCell>{t('方向')}</TableCell>
-                <TableCell align="right">{t('最新价格')}</TableCell>
-                <TableCell align="right">24h</TableCell>
-                <TableCell align="right">{t('综合评分')}</TableCell>
-                <TableCell align="right">{t('建议杠杆')}</TableCell>
-                <TableCell align="right">{t('24h成交量')}</TableCell>
-                <TableCell align="right">{t('未实现盈亏')}</TableCell>
-                <TableCell align="right">{t('操作')}</TableCell>
-              </TableRow>
-            </TableHead>
-            <TableBody>
-              {filtered.map((contract, index) => {
-                const planReason = planDisabledReason(contract);
-                const change = Number(contract.changePercent24h);
-                const held = contract.positions.length > 0;
-                const direction = contract.positions.length === 1 ? positionDirection(contract.positions[0]) : contract.trendDirection;
-                const tone = directionTone(direction);
-                const positionPnl = contract.positions.reduce((sum, position) => sum + Number(position.unrealizedPnl ?? 0), 0);
-                return (
-                  <TableRow key={String(contract.instId)}>
-                    <TableCell>{index + 1}</TableCell>
-                    <TableCell>
-                      <button type="button" className="font-semibold tracking-[-0.015em]" onClick={() => setChartInstId(String(contract.instId))}>{String(contract.instId ?? '--')}</button>
-                    </TableCell>
-                    <TableCell className={cn(tone === 'success' && 'text-up', tone === 'error' && 'text-down')}>{contract.positions.length === 1 ? formatSide(direction) : formatTrend(contract.trendDirection)}</TableCell>
-                    <TableCell align="right">{formatPrice(contract.lastPrice)}</TableCell>
-                    <TableCell align="right" style={{ color: pnlColor(change) }}>{formatPercent(change)}</TableCell>
-                    <TableCell align="right">{formatNumber(contract.score, 0)}</TableCell>
-                    <TableCell align="right">{formatLeverage(contract.suggestedLeverage)}</TableCell>
-                    <TableCell align="right">{formatVolume(contract.volume24h)}</TableCell>
-                    <TableCell align="right" style={{ color: held ? pnlColor(positionPnl) : undefined }}>{held ? formatUSDT(positionPnl) : t('未持仓')}</TableCell>
-                    <TableCell align="right">
-                      <div className="flex flex-wrap justify-end gap-2">
-                        {contract.positions.map((position) => (
-                          <ClosePositionButton key={positionKey(position)} disabledReason={closePosition.disabledReason}
-                            loading={closePosition.loading} onClick={() => closePosition.select(position)}
-                            label={`${t('平仓')} · ${formatSide(positionDirection(position))} · ${formatSide(position.marginMode)}`} />
-                        ))}
-                        <Button variant="primary" disabled={planning || Boolean(planReason)}
-                          onClick={() => setPlanRequest({ candidate: contract, recommended: false })}>
-                          {planning && !planRequest?.recommended && planRequest?.candidate.instId === contract.instId ? t('推理中') : t('AI计划')}
-                        </Button>
-                      </div>
-                      {planReason && <div className="mt-1 text-[12px] text-muted">{planReason}</div>}
-                    </TableCell>
-                  </TableRow>
-                );
-              })}
-            </TableBody>
-          </ScrollableTable>
+          <ul aria-label={t('合约机会')} className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
+            {filtered.map((contract) => {
+              const direction = contract.positions.length === 1 ? positionDirection(contract.positions[0]) : contract.trendDirection;
+              const tone = directionTone(direction);
+              const positionPnl = contract.positions.reduce((sum, position) => sum + Number(position.unrealizedPnl ?? 0), 0);
+              return (
+                <li key={String(contract.instId)} className="min-w-0 rounded-xl border border-line bg-raised p-3">
+                  <div className="flex items-baseline justify-between gap-2">
+                    <button type="button" className="min-w-0 break-all text-left text-sm font-semibold hover:underline"
+                      onClick={() => setChartInstId(String(contract.instId))}>
+                      <span className="mr-2 text-xs tabular-nums text-muted">#{contract.rank}</span>{String(contract.instId)}
+                    </button>
+                    <span className={cn('shrink-0 text-xs', tone === 'success' && 'text-up', tone === 'error' && 'text-down')}>
+                      {contract.positions.length === 1 ? formatSide(direction) : formatTrend(contract.trendDirection)}
+                    </span>
+                  </div>
+                  <dl className="mt-3 grid grid-cols-2 gap-x-2 gap-y-2 text-xs tabular-nums">
+                    <CardMetric label={t('最新价格')} value={formatPrice(contract.lastPrice)} />
+                    <CardMetric label={t('24h 涨跌幅')} value={formatPercent(contract.changePercent24h)} color={pnlColor(contract.changePercent24h)} />
+                    <CardMetric label={t('综合评分')} value={formatNumber(contract.score, 0)} />
+                    <CardMetric label={t('流动性评分')} value={formatNumber(contract.scoreBreakdown?.liquidity, 0)} />
+                    <CardMetric label={t('24h 成交额 (USDT)')} value={formatVolume(contract.volume24h)} />
+                    <CardMetric label={t('建议杠杆')} value={formatLeverage(contract.suggestedLeverage)} />
+                  </dl>
+                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-2">
+                    <span className="text-xs text-muted" style={{ color: contract.positions.length ? pnlColor(positionPnl) : undefined }}>
+                      {contract.positions.length ? `${t('未实现盈亏')} ${formatUSDT(positionPnl)}` : t('未持仓')}
+                    </span>
+                    {contract.positions.map((position) => (
+                      <ClosePositionButton key={positionKey(position)} disabledReason={closePosition.disabledReason}
+                        loading={closePosition.loading} onClick={() => closePosition.select(position)}
+                        label={`${t('平仓')} · ${formatSide(positionDirection(position))} · ${formatSide(position.marginMode)}`} />
+                    ))}
+                    <Button variant="primary" onClick={() => navigate(`/agents?createSymbol=${encodeURIComponent(String(contract.instId))}`)}>
+                      {t('AI计划')}
+                    </Button>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
         )}
       </div>
       <CandleDialog instId={chartInstId} open={Boolean(chartInstId)} onClose={() => setChartInstId('')} />
@@ -373,6 +367,10 @@ function highestScore(candidates: ContractCandidate[]) {
 
 function SectionError({ label, message }: { label: string; message?: string }) {
   return message ? <Alert severity="error">{label} · {message}</Alert> : null;
+}
+
+function CardMetric({ label, value, color }: { label: string; value: string; color?: string }) {
+  return <div><dt className="text-muted">{label}</dt><dd className="font-medium" style={{ color }}>{value}</dd></div>;
 }
 
 function Stat({ label, value, hint, color }: { label: string; value: string; hint?: string; color?: string }) {

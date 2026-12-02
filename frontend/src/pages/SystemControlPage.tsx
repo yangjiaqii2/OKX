@@ -102,7 +102,6 @@ export function SystemControlPage() {
   if (!isAdmin) {
     return <PageShell title={t('系统控制')} maxWidth={760}>
       <PageHeader title={t('系统控制')} />
-      <Alert className="mt-5" severity="warning">{t('无权限，仅管理员可以操作系统控制。')}</Alert>
     </PageShell>;
   }
 

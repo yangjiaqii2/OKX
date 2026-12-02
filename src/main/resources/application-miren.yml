@@ -9,8 +9,8 @@ spring:
     username: ${MYSQL_USER}
     password: ${MYSQL_PASSWORD}
     hikari:
-      minimum-idle: 1
-      maximum-pool-size: 4
+      minimum-idle: 2
+      maximum-pool-size: 12
   sql:
     init:
       mode: never
@@ -34,7 +34,7 @@ quant:
     recovery:
       enabled: ${QUANT_AGENT_RECOVERY_ENABLED:true}
     selection:
-      deep-analysis-limit: ${QUANT_AGENT_DEEP_ANALYSIS_LIMIT:12}
+      deep-analysis-limit: ${QUANT_AGENT_DEEP_ANALYSIS_LIMIT:24}
       deep-analysis-concurrency: ${QUANT_AGENT_DEEP_ANALYSIS_CONCURRENCY:3}
       deep-analysis-rotation-quota: ${QUANT_AGENT_DEEP_ANALYSIS_ROTATION_QUOTA:6}
     timeout:

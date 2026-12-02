@@ -1,5 +1,6 @@
 package com.example.quant.okxtrade;
 
+import com.example.quant.auth.AuthUserContext;
 import com.example.quant.crypto.OkxRestClient;
 import com.fasterxml.jackson.databind.JsonNode;
 import java.time.Duration;
@@ -22,6 +23,17 @@ public class OkxAccountConfigService implements OkxPositionModeProvider {
 
     @Override
     public OkxPositionMode positionMode() {
+        // A prior user's cached hedge/net mode cannot describe this bound account.
+        if (AuthUserContext.requiresBoundOkxAccount()) {
+            JsonNode response = okxRestClient.privateGet("/api/v5/account/config");
+            if (response == null || !"0".equals(response.path("code").asText()) || response.path("data").size() != 1)
+                throw new IllegalStateException("OKX account position mode unavailable");
+            return switch (response.path("data").path(0).path("posMode").asText()) {
+                case "net_mode" -> OkxPositionMode.NET;
+                case "long_short_mode" -> OkxPositionMode.LONG_SHORT;
+                default -> throw new IllegalStateException("Unknown OKX account position mode");
+            };
+        }
         long now = System.currentTimeMillis();
         OkxPositionMode current = cachedMode;
         if (current != null && now < expiresAtMillis) {

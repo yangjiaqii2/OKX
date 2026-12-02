@@ -5,6 +5,7 @@ import com.example.quant.account.ClosePositionRecordEntity;
 import com.example.quant.account.ClosePositionRecordRepository;
 import com.example.quant.account.PositionSnapshotService;
 import com.example.quant.account.dto.PositionSummary;
+import com.example.quant.agent.platform.SingleSymbolTradeRecordRepository;
 import com.example.quant.auth.AuthUserContext;
 import com.example.quant.system.SystemControlService;
 import com.example.quant.ledger.LedgerPnlService;
@@ -42,6 +43,12 @@ public class AutoTradeProfitService {
     private LedgerPnlService ledgerPnl;
     private TradeFillRepository tradeFillRepository;
     private TradeOrderRepository tradeOrderRepository;
+    private SingleSymbolTradeRecordRepository singleSymbolTradeRecordRepository;
+
+    @Autowired(required = false)
+    void configureSingleSymbolTradeRecords(SingleSymbolTradeRecordRepository repo) {
+        this.singleSymbolTradeRecordRepository = repo;
+    }
 
     public AutoTradeProfitService(
             AutoTradeRecordRepository recordRepository,
@@ -153,6 +160,17 @@ public class AutoTradeProfitService {
         BigDecimal todayRealizedPnl = ledgerAvailable ? ledger.todayNetRealizedPnl()
                 : !fundingUnattributed && closeProfit.reconciledCount() > 0
                 ? closeProfit.todayRealizedNetPnl() : null;
+
+        if (singleSymbolTradeRecordRepository != null) {
+            for (var trade : singleSymbolTradeRecordRepository.findSettledExchangeTrades(username)) {
+                realizedPnl = zeroIfNull(realizedPnl).add(trade.getRealizedPnlUsdt());
+                todayRealizedPnl = zeroIfNull(todayRealizedPnl);
+                if (today.equals(tradingDayResolver.tradingDate(trade.getClosedAt()))) {
+                    todayRealizedPnl = todayRealizedPnl.add(trade.getRealizedPnlUsdt());
+                }
+                realizedAvailable = true;
+            }
+        }
         BigDecimal totalNetPnl = realizedAvailable && unrealizedPnl != null ? realizedPnl.add(unrealizedPnl) : null;
         String dataQuality = fundingUnattributed ? ledger.dataQuality()
                 : ledgerAvailable ? ledger.dataQuality()

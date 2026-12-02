@@ -21,6 +21,17 @@ public class TradingStartupRecovery {
     private final OkxRuntimeReconciliationService exchangeReconciliation;
     private final SystemControlService systemControl;
     private final TradingProperties trading;
+    private com.example.quant.agent.platform.TradingAgentRepository tradingAgentRepository;
+    private com.example.quant.account.ExchangePositionRepository exchangePositionRepository;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void configureMultiUserRecoveryRepositories(
+            com.example.quant.agent.platform.TradingAgentRepository tradingAgentRepository,
+            com.example.quant.account.ExchangePositionRepository exchangePositionRepository
+    ) {
+        this.tradingAgentRepository = tradingAgentRepository;
+        this.exchangePositionRepository = exchangePositionRepository;
+    }
 
     public TradingStartupRecovery(AutoTradeRecoveryTask recoveryTask, TradingReadinessService readiness) {
         this(recoveryTask, readiness, null, null, null);
@@ -49,6 +60,42 @@ public class TradingStartupRecovery {
         String owner = systemControl == null
                 ? OkxCredentialStore.SYSTEM_USER : systemControl.autoTradeOwnerUsername();
         recover(owner, false);
+        reconcileAdditionalAgentOwners(owner);
+    }
+
+    /**
+     * P7: 启动对账扩展到所有非 PAPER Agent 所属账户与仍有未平持仓的账户（避免仅对账全局主用户）。
+     */
+    int reconcileAdditionalAgentOwners(String primaryOwner) {
+        java.util.LinkedHashSet<String> extraOwners = new java.util.LinkedHashSet<>();
+        if (tradingAgentRepository != null) {
+            tradingAgentRepository.findAll().stream()
+                    .filter(a -> a.getRunMode() != com.example.quant.agent.platform.TradingAgentRunMode.PAPER)
+                    .map(com.example.quant.agent.platform.TradingAgentEntity::getUserName)
+                    .filter(u -> u != null && !u.isBlank() && !u.equals(primaryOwner))
+                    .forEach(extraOwners::add);
+        }
+        if (exchangePositionRepository != null) {
+            exchangePositionRepository.findByOwnershipNot("CLOSED").stream()
+                    .filter(p -> p.getSize() != null && p.getSize().signum() > 0)
+                    .map(com.example.quant.account.ExchangePositionEntity::getUserName)
+                    .filter(u -> u != null && !u.isBlank() && !u.equals(primaryOwner))
+                    .forEach(extraOwners::add);
+        }
+        int reconciled = 0;
+        for (String extra : extraOwners) {
+            try {
+                recoveryTask.runOnceForOwner(extra);
+                if (exchangeReconciliation != null) {
+                    exchangeReconciliation.reconcile(extra);
+                }
+                reconciled++;
+            } catch (RuntimeException ex) {
+                org.slf4j.LoggerFactory.getLogger(TradingStartupRecovery.class)
+                        .warn("Multi-user startup reconciliation failed for user={}: {}", extra, ex.getMessage());
+            }
+        }
+        return reconciled;
     }
 
     @EventListener

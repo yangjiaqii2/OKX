@@ -660,7 +660,7 @@ public class OkxContractScanner {
         long scoreUnavailable = v2Scores.size() - scoreAvailable;
         log.debug("scanV2 selection scores candidates={} available={} unavailable={}",
                 v2Scores.size(), scoreAvailable, scoreUnavailable);
-        // 8. 交易资格优先 + V2 selection score 排序，然后才截断到 topCandidateLimit。
+        // 8. 交易资格优先 + V2 与流动性加权排序，然后才截断到 topCandidateLimit。
         //    截断发生在资格判断之后，合法交易候选不会被"仅可观察"的高分候选挤出交付列表。
         List<ContractCandidate> rankedAll = rankCandidates(candidates, v2Scores, agentProperties, pinnedInstIds);
         int publishedCount = Math.min(rankedAll.size(), agentProperties.topCandidateLimit());
@@ -676,6 +676,12 @@ public class OkxContractScanner {
         int tradeGatePassed = (int) candidates.stream()
                 .filter(c -> tradableNow(c, agentProperties))
                 .count();
+        Map<String, BigDecimal> scoreDist = com.example.quant.agent.scan.ScanStatisticsCalculator.scoreDistribution(
+                candidates, v2Scores);
+        Map<String, BigDecimal> factorAvgs = com.example.quant.agent.scan.ScanStatisticsCalculator.factorAverages(
+                candidates, v2Scores);
+        Map<String, Integer> rejectCounts = com.example.quant.agent.scan.ScanStatisticsCalculator.rejectReasonCounts(
+                outcome, candidates);
         ScanDiagnostics diagnostics = ScanDiagnostics.fromV2(
                 outcome, snapshots.size(),
                 buildProviderStatus(providerStatus, oiByInstId, fundingByInstId,
@@ -685,19 +691,25 @@ public class OkxContractScanner {
                 deepTargetLimit,
                 signalPassed,
                 tradeGatePassed,
-                ranked.size());
+                ranked.size(),
+                (int) scoreAvailable,
+                scoreDist,
+                factorAvgs,
+                rejectCounts);
         ScanRunReport report = buildScanReport(ctx, diagnostics, snapshots.size(), outcome.passed().size(),
                 deepTargetLimit, ranked.size());
         long deliveredEligible = ranked.stream().filter(c -> tradableNow(c, agentProperties)).count();
         log.info("scanV2 universe={} passed={} rejected={} deepTargetLimit={} deepTargets={} "
-                        + "pinnedWaiting={} turnoverHead={} rotation={} deepCompleted={} "
+                        + "pinnedWaiting={} turnoverHead={} rotation={} deepCompleted={} scored={} "
                         + "signal={} tradeGate={} finalRank={} deliveredTradeReady={} "
-                        + "skippedByDeadline={} providerTimeouts={} funnel={}",
+                        + "skippedByDeadline={} providerTimeouts={} scoreDist={} topRejects={} funnel={}",
                 snapshots.size(), outcome.passed().size(), outcome.rejected().size(),
                 deepTargetLimit, deepTargets.size(),
                 allocation.pinnedCount(), allocation.headCount(), allocation.rotationCount(), candidates.size(),
+                scoreAvailable,
                 signalPassed, tradeGatePassed, ranked.size(), deliveredEligible,
                 ctx.skippedByDeadline(), ctx.providerTimeoutCount(),
+                scoreDist, rejectCounts,
                 outcome.funnel().stages());
         logScanFinished(ctx, report);
         if (ctx.status() != ScanRunStatus.COMPLETED) {
@@ -718,7 +730,7 @@ public class OkxContractScanner {
      * 交易资格判断留到下游——结果是"信息丰富但当前不可交易"的候选会把合法交易候选挤出交付列表，
      * 被挤掉的候选<b>没有任何递补机会</b>。
      *
-     * <p>这里把资格判断提到截断之前，并按<b>四个互斥档位</b>分组，组内再按 V2 排名：
+     * <p>这里把资格判断提到截断之前，并按<b>四个互斥档位</b>分组，组内按 V2 排名分（95%）和流动性原始分（5%）排序：
      * <ol>
      *   <li>{@link #TIER_PINNED}：已存在活跃等待入场意图。不进交付列表它就既不会触发也不会失效，
      *       只能静默到过期，所以必须保证名额；</li>
@@ -760,6 +772,9 @@ public class OkxContractScanner {
                 .sorted(deliveryComparator(v2Scores, tiers))
                 .toList();
     }
+
+    private static final BigDecimal DELIVERY_LIQUIDITY_WEIGHT = new BigDecimal("0.05");
+    private static final BigDecimal DELIVERY_V2_WEIGHT = BigDecimal.ONE.subtract(DELIVERY_LIQUIDITY_WEIGHT);
 
     private static final int TIER_OBSERVE_ONLY = 0;
     private static final int TIER_PLAN_ELIGIBLE = 1;
@@ -814,7 +829,17 @@ public class OkxContractScanner {
                                                                     Map<String, Integer> tiers) {
         return Comparator.comparing((ContractCandidate c) -> tiers.getOrDefault(c.instId(), TIER_OBSERVE_ONLY))
                 .reversed()
+                .thenComparing(c -> deliveryScore(c, v2Scores), Comparator.nullsLast(Comparator.reverseOrder()))
                 .thenComparing((left, right) -> V2SelectionScoreCalculator.compareForRanking(left, right, v2Scores));
+    }
+
+    private static BigDecimal deliveryScore(ContractCandidate candidate, Map<String, V2SelectionScoreResult> scores) {
+        V2SelectionScoreResult result = scores == null ? null : scores.get(candidate.instId());
+        if (result == null || result.rankingScore() == null) return null;
+        // A legacy snapshot without a breakdown has no measured liquidity contribution.
+        int liquidity = candidate.scoreBreakdown() == null ? 0 : candidate.scoreBreakdown().liquidity();
+        return result.rankingScore().multiply(DELIVERY_V2_WEIGHT)
+                .add(BigDecimal.valueOf(liquidity).multiply(DELIVERY_LIQUIDITY_WEIGHT));
     }
 
     private List<ContractCandidate> finishDeadlineExceeded(ScanContext ctx, String stage) {

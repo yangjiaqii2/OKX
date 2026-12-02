@@ -56,6 +56,12 @@ public class OrderConfirmService {
     private final TradePlanRecordService tradePlanRecordService;
     private final AutoTradeBudgetService budgetService;
     private final Clock clock;
+    private com.example.quant.observability.QuantObservabilityService observabilityService;
+
+    @Autowired(required = false)
+    void configureObservabilityService(com.example.quant.observability.QuantObservabilityService observabilityService) {
+        this.observabilityService = observabilityService;
+    }
     private DailyRiskService dailyRiskService;
     private PlanExecutionRisk executionRisk;
     private OkxInstrumentRulesProvider instrumentRulesProvider;
@@ -364,16 +370,39 @@ public class OrderConfirmService {
                     order.id(), order.instId(), order.side(), order.posSide(), order.orderType(), order.tdMode(),
                     order.size(), order.price());
             OrderExecutionResult acceptedResult = null;
+            Instant orderSentTime = clock.instant();
             try {
                 OrderExecutionResult result = okxTradeAdapter.placeOrder(order);
+                Instant ackTime = clock.instant();
                 if (result.submitted()) acceptedResult = result;
                 if (result.submitted()) {
-                    order.markSubmitted(clock.instant(), result.externalOrderId());
+                    order.markSubmitted(ackTime, result.externalOrderId());
                     if (result.filled()) {
                         markBudgetUsed(order);
                     }
                     if (tradePlanRecordService != null && order.tradePlanId() != null) {
                         tradePlanRecordService.markOrderSubmitted(order.tradePlanId(), result.externalOrderId());
+                    }
+                    if (observabilityService != null) {
+                        String currentScanId = org.slf4j.MDC.get("coverageScanId");
+                        BigDecimal fillPx = result.filled() ? order.price() : null;
+                        Instant fillAt = result.filled() ? ackTime : null;
+                        observabilityService.recordOrderSubmission(
+                                order.id().toString(),
+                                currentScanId,
+                                owner,
+                                null,
+                                order.instId(),
+                                order.posSide() != null && !order.posSide().isBlank() ? order.posSide() : order.side(),
+                                agentManagedAuto ? "AGENT_PLATFORM" : (autoFixedMargin ? "AUTO_TRADE_V1" : "MANUAL"),
+                                "v1",
+                                order.createdAt(),
+                                order.price(),
+                                orderSentTime,
+                                ackTime,
+                                fillPx,
+                                fillAt
+                        );
                     }
                     log.info("OKX order submitted id={} instId={} externalOrderId={} message={}",
                             order.id(), order.instId(), result.externalOrderId(), result.message());

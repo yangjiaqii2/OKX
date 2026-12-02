@@ -1,15 +1,17 @@
+import { FixedContractExitAudit, type FixedTradeAudit } from '../components/FixedContractExitAudit';
 import { BookOpen, Bot, Check, Clock, Pause, Pin, Play, Plus, ShieldCheck, Sliders, Sparkles, Terminal, Trash2, X, Zap } from 'lucide-react';
 import { FormEvent, useEffect, useState } from 'react';
 import { useNotify } from 'react-admin';
-import { Link } from 'react-router-dom';
-import { quantApi } from '../api/quantApi';
+import { Link, useSearchParams } from 'react-router-dom';
+import { quantApi, type ExitOverrides } from '../api/quantApi';
+import { ExitPolicyEditor } from '../components/ExitPolicyEditor';
 import { BrandMark } from '../components/BrandMark';
 import { PageHeader, PageShell } from '../components/PageShell';
 import { PanelState } from '../components/PanelState';
 import { Alert } from '../components/ui/alert';
 import { Button } from '../components/ui/button';
 import { ConfirmDialog } from '../components/ui/confirm-dialog';
-import { Field, Input } from '../components/ui/field';
+import { Field, Input, SelectInput } from '../components/ui/field';
 import { t, useLanguage } from '../i18n';
 import { cn } from '../lib/cn';
 
@@ -42,6 +44,7 @@ type TradingAgent = {
   minFinalRankScore: number;
   maxSingleLossPct: number;
   maxDailyLossPct: number;
+  entryDirection: 'FOLLOW' | 'REVERSE';
   directionPreference: 'BOTH' | 'LONG_ONLY' | 'SHORT_ONLY';
   symbolWhitelist: string;
   symbolBlacklist: string;
@@ -53,6 +56,20 @@ type TradingAgent = {
   lastSummary?: string | null;
   lastErrorCode?: string | null;
   lastRunAt?: string | null;
+  mode?: string | null;
+  activeSymbol?: string | null;
+  exitPolicyOverrides?: ExitOverrides;
+  cumulativeRealizedPnlUsdt?: number | null;
+  cumulativeFeeUsdt?: number | null;
+  currentEquityUsdt?: number | null;
+  nextOrderMarginUsdt?: number | null;
+  tpPct?: number | null;
+  slPct?: number | null;
+  startedAt?: string | null;
+  nextTradeAt?: string | null;
+  activePositionSide?: string | null;
+  activeEntryPrice?: number | null;
+  activeMarginUsdt?: number | null;
 };
 
 type AgentRunStep = {
@@ -97,77 +114,127 @@ type AgentMemory = {
   updatedAt: string;
 };
 
-type AgentFormState = {
-  id: number | null;
-  name: string;
-  templateCode: string;
-  runMode: 'PAPER' | 'MANUAL_CONFIRM' | 'AUTO';
-  llmProfileId: string;
-  allocatedBudgetUsdt: string;
-  maxOpenPositions: string;
-  maxLeverage: string;
-  minTotalScore: string;
-  minFinalRankScore: string;
-  maxSingleLossPct: string;
-  maxDailyLossPct: string;
-  directionPreference: 'BOTH' | 'LONG_ONLY' | 'SHORT_ONLY';
-  symbolWhitelist: string;
-  symbolBlacklist: string;
-  systemPrompt: string;
-  toolCallingEnabled: boolean;
-  evalIntervalMinutes: number;
+type AgentCandle = {
+  ts: number;
+  o: number;
+  h: number;
+  l: number;
+  c: number;
+  v: number;
 };
 
-const PROMPT_DISCIPLINE_CHIPS = [
-  '拒绝长上影线追高，宁可观望',
-  '优先等待 5M 回踩均线企稳后再入场',
-  '仅在高流动性、盘口价差 ≤ 5bps 时出手',
-  '震荡市降低出手频率，只做高胜率突破',
-  '资金费率极端拥挤时自动跳过，避免反向挤压',
-  '若同一标的近期刚止损，本轮优先观望',
-];
+type AgentCandlePayload = {
+  symbol: string;
+  lastPrice?: number | null;
+  changePct?: number | null;
+  unrealizedPnl?: number | null;
+  candles: AgentCandle[];
+};
 
-function defaultFormFromTemplate(template?: AgentTemplate): AgentFormState {
+const protectionLabels: Record<string, string> = {
+  PROTECTION_CONFIRMED: '保护单已确认',
+  AWAITING_POSITION_UPDATE: '等待持仓张数更新',
+  AWAITING_TARGET_AMENDMENT: '等待止盈调整确认',
+  SMALL_POSITION_TRAILING: '小仓位追踪止损',
+  RUNNER_PROTECTED: '剩余仓位追踪止损',
+  AWAITING_STOP_CONFIRMATION: '等待止损确认',
+  AWAITING_STOP_AMENDMENT: '等待止损调整确认',
+  AWAITING_TARGET_CONFIRMATION: '等待分档止盈确认',
+  QUANTITY_RECONCILIATION_PENDING: '持仓张数待核对',
+  ENTRY_PARTIALLY_FILLED: '开仓部分成交',
+  EXIT_EXECUTION_PENDING: '退出成交待确认',
+  RETIRING_LEGACY_OCO: '正在替换旧保护单',
+  RETRYING_POST_ONLY: '正在重挂只挂单止盈',
+  POST_ONLY_FALLBACK: '只挂单已降级为标记价市价止盈',
+  SINGLE_TARGET_PROTECTED: '小仓位单档止盈已就绪',
+  AWAITING_ENTRY_FEE: '等待实际开仓费用',
+  EXIT_FILL_FACTS_PENDING: '等待退出成交明细',
+  RECONCILIATION_PENDING: '等待交易所对账',
+  RETIRING_EXIT_ORDERS: '正在清理平仓残单',
+  RETIRING_REDUNDANT_STOP: '正在清理重复止损',
+  RETIRED: '残单已清理',
+};
+
+type AgentTradeRecord = FixedTradeAudit & {
+  id: number;
+  agentId: number;
+  symbol: string;
+  direction: string;
+  orderId?: string | null;
+  marginUsdt: number;
+  leverage: number;
+  contractSize: number;
+  entryPrice: number;
+  tpPrice?: number | null;
+  slPrice?: number | null;
+  tp2Price?: number | null;
+  tp3Price?: number | null;
+  confirmedStopPrice?: number | null;
+  protectionStatus?: string | null;
+  protectionStage?: number | null;
+  exitPrice?: number | null;
+  realizedPnlUsdt?: number | null;
+  feeUsdt?: number | null;
+  status: string;
+  aiModel?: string | null;
+  aiRawDirection?: string | null;
+  aiDirectionMode?: string | null;
+  signalSource?: string | null;
+  analysisReason?: string | null;
+  openedAt: string;
+  closedAt?: string | null;
+};
+
+type AgentFormState = {
+  exitPolicyOverrides: ExitOverrides;
+  id: number | null;
+  name: string;
+  symbol: string;
+  runMode: 'PAPER' | 'MANUAL_CONFIRM' | 'AUTO';
+  allocatedBudgetUsdt: string;
+  maxLeverage: string;
+  maxSingleLossPct: string;
+  entryDirection: 'FOLLOW' | 'REVERSE';
+  directionPreference: 'BOTH' | 'LONG_ONLY' | 'SHORT_ONLY';
+};
+
+function defaultSingleSymbolForm(): AgentFormState {
   return {
     id: null,
-    name: template ? template.title : '稳健趋势 Agent',
-    templateCode: template ? template.code : 'TREND_BALANCED',
-    runMode: 'PAPER',
-    llmProfileId: '',
-    allocatedBudgetUsdt: String(template?.defaultBudgetUsdt ?? 100),
-    maxOpenPositions: String(template?.defaultMaxOpenPositions ?? 2),
-    maxLeverage: String(template?.defaultMaxLeverage ?? 5),
-    minTotalScore: String(template?.defaultMinTotalScore ?? 65),
-    minFinalRankScore: String(template?.defaultMinFinalRankScore ?? 65),
-    maxSingleLossPct: String(template?.defaultMaxSingleLossPct ?? 1.2),
-    maxDailyLossPct: String(template?.defaultMaxDailyLossPct ?? 3.5),
-    directionPreference: template?.defaultDirection ?? 'BOTH',
-    symbolWhitelist: '',
-    symbolBlacklist: '',
-    systemPrompt: template?.defaultSystemPrompt ?? '',
-    toolCallingEnabled: true,
-    evalIntervalMinutes: 5,
+    name: 'BTC 实时单币 Agent',
+    exitPolicyOverrides: {},
+    symbol: 'BTC-USDT-SWAP',
+    runMode: 'AUTO',
+    allocatedBudgetUsdt: '50',
+    maxLeverage: '20',
+    maxSingleLossPct: '1.5',
+    entryDirection: 'FOLLOW',
+    directionPreference: 'BOTH',
   };
 }
 
 export function AgentsPage() {
   useLanguage();
   const notify = useNotify();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
+  const [loadingExitReport, setLoadingExitReport] = useState(false);
   const [runningId, setRunningId] = useState<number | null>(null);
-  const [templates, setTemplates] = useState<AgentTemplate[]>([]);
   const [agents, setAgents] = useState<TradingAgent[]>([]);
-  const [llmProfiles, setLlmProfiles] = useState<LlmProfileOption[]>([]);
   const [wsStatus, setWsStatus] = useState<{ state?: string; reason?: string }>({});
   const [editorOpen, setEditorOpen] = useState(false);
-  const [form, setForm] = useState<AgentFormState>(() => defaultFormFromTemplate());
+  const [form, setForm] = useState<AgentFormState>(() => defaultSingleSymbolForm());
   const [selectedTraceAgent, setSelectedTraceAgent] = useState<TradingAgent | null>(null);
   const [runs, setRuns] = useState<AgentRun[]>([]);
   const [loadingRuns, setLoadingRuns] = useState(false);
   const [selectedMemoryAgent, setSelectedMemoryAgent] = useState<TradingAgent | null>(null);
   const [memories, setMemories] = useState<AgentMemory[]>([]);
   const [loadingMemories, setLoadingMemories] = useState(false);
+  const [selectedTradeAgent, setSelectedTradeAgent] = useState<TradingAgent | null>(null);
+  const [tradeRecords, setTradeRecords] = useState<AgentTradeRecord[]>([]);
+  const [loadingTrades, setLoadingTrades] = useState(false);
+  const [candlesByAgent, setCandlesByAgent] = useState<Record<number, AgentCandlePayload>>({});
   const [reflecting, setReflecting] = useState(false);
   const [newMemory, setNewMemory] = useState({ memoryType: 'USER_RULE', instId: '', content: '', pinned: true });
   const [deleteTarget, setDeleteTarget] = useState<TradingAgent | null>(null);
@@ -175,16 +242,15 @@ export function AgentsPage() {
   async function loadAll() {
     setLoading(true);
     try {
-      const [tpls, list, profiles, ws] = await Promise.all([
-        quantApi.agentTemplates() as Promise<AgentTemplate[]>,
+      const [list, ws] = await Promise.all([
         quantApi.agents() as Promise<TradingAgent[]>,
-        quantApi.llmProfiles() as Promise<LlmProfileOption[]>,
         quantApi.agentWsStatus().catch(() => ({})) as Promise<{ state?: string; reason?: string }>,
       ]);
-      setTemplates(Array.isArray(tpls) ? tpls : []);
       setAgents(Array.isArray(list) ? list : []);
-      setLlmProfiles(Array.isArray(profiles) ? profiles : []);
       setWsStatus(ws ?? {});
+      if (Array.isArray(list) && list.length > 0) {
+        void loadCandlesForAgents(list);
+      }
     } catch (error) {
       notify(error instanceof Error ? error.message : t('加载交易 Agent 失败'), { type: 'error' });
     } finally {
@@ -195,6 +261,38 @@ export function AgentsPage() {
   useEffect(() => {
     void loadAll();
   }, []);
+
+  useEffect(() => {
+    const createSym = searchParams.get('createSymbol');
+    if (createSym && createSym.trim()) {
+      const normalized = createSym.trim().toUpperCase();
+      setForm({
+        ...defaultSingleSymbolForm(),
+        name: normalized,
+        symbol: normalized,
+      });
+      setEditorOpen(true);
+      const next = new URLSearchParams(searchParams);
+      next.delete('createSymbol');
+      setSearchParams(next, { replace: true });
+    }
+  }, [searchParams, setSearchParams]);
+
+  useEffect(() => {
+    if (agents.length === 0) return;
+    const timer = window.setInterval(async () => {
+      try {
+        const list = (await quantApi.agents()) as TradingAgent[];
+        if (Array.isArray(list)) {
+          setAgents(list);
+          void loadCandlesForAgents(list);
+        }
+      } catch {
+        void loadCandlesForAgents(agents);
+      }
+    }, 10000);
+    return () => window.clearInterval(timer);
+  }, [agents.length]);
 
   async function loadRuns(agent: TradingAgent) {
     setSelectedTraceAgent(agent);
@@ -277,42 +375,78 @@ export function AgentsPage() {
     }
   }
 
+  async function loadCandlesForAgents(list: TradingAgent[]) {
+    const entries = await Promise.all(
+      list.map(async (a) => {
+        try {
+          const data = (await quantApi.agentCandles(a.id, 60)) as AgentCandlePayload;
+          return [a.id, data] as const;
+        } catch {
+          return null;
+        }
+      }),
+    );
+    setCandlesByAgent((prev) => {
+      const next = { ...prev };
+      for (const item of entries) {
+        if (item) next[item[0]] = item[1];
+      }
+      return next;
+    });
+  }
+
+  async function loadTrades(agent: TradingAgent) {
+    setSelectedTradeAgent(agent);
+    setLoadingTrades(true);
+    try {
+      const data = (await quantApi.agentTrades(agent.id, 30)) as AgentTradeRecord[];
+      setTradeRecords(Array.isArray(data) ? data : []);
+    } catch (error) {
+      notify(error instanceof Error ? error.message : t('加载开仓记录失败'), { type: 'error' });
+    } finally {
+      setLoadingTrades(false);
+    }
+  }
+
+  async function downloadExitReport() {
+    setLoadingExitReport(true);
+    try {
+      const report = await quantApi.exitCostReport();
+      const url = URL.createObjectURL(new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' }));
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = 'fixed-symbol-exit-cost-report.json';
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      notify(t('已检查 {scanned} 个 Agent，{filtered} 个的备用止损距离低于成本底线，使用时将自动放宽', {
+        scanned: report.scannedAgents, filtered: report.filteredAgents,
+      }), { type: 'info' });
+    } catch (error) {
+      notify(error instanceof Error ? error.message : t('未能生成成本筛选报告'), { type: 'error' });
+    } finally {
+      setLoadingExitReport(false);
+    }
+  }
+
   function openCreate() {
-    setForm(defaultFormFromTemplate(templates[0]));
+    setForm(defaultSingleSymbolForm());
     setEditorOpen(true);
   }
 
   function openEdit(agent: TradingAgent) {
     setForm({
       id: agent.id,
+      exitPolicyOverrides: agent.exitPolicyOverrides ?? {},
       name: agent.name,
-      templateCode: agent.templateCode,
+      symbol: agent.activeSymbol || agent.symbolWhitelist || 'BTC-USDT-SWAP',
       runMode: agent.runMode,
-      llmProfileId: agent.llmProfileId ? String(agent.llmProfileId) : '',
       allocatedBudgetUsdt: String(agent.allocatedBudgetUsdt),
-      maxOpenPositions: String(agent.maxOpenPositions),
       maxLeverage: String(agent.maxLeverage),
-      minTotalScore: String(agent.minTotalScore),
-      minFinalRankScore: String(agent.minFinalRankScore),
       maxSingleLossPct: String(agent.maxSingleLossPct),
-      maxDailyLossPct: String(agent.maxDailyLossPct),
+      entryDirection: agent.entryDirection ?? 'FOLLOW',
       directionPreference: agent.directionPreference,
-      symbolWhitelist: agent.symbolWhitelist ?? '',
-      symbolBlacklist: agent.symbolBlacklist ?? '',
-      systemPrompt: agent.systemPrompt ?? '',
-      toolCallingEnabled: agent.toolCallingEnabled !== false,
-      evalIntervalMinutes: agent.evalIntervalMinutes ?? 5,
     });
     setEditorOpen(true);
-  }
-
-  function applyTemplate(template: AgentTemplate) {
-    setForm((current) => ({
-      ...defaultFormFromTemplate(template),
-      id: current.id,
-      llmProfileId: current.llmProfileId,
-      runMode: current.runMode,
-    }));
   }
 
   async function submitForm(event: FormEvent<HTMLFormElement>) {
@@ -322,23 +456,17 @@ export function AgentsPage() {
     try {
       await quantApi.saveAgent({
         id: form.id,
+        ...(form.runMode === 'AUTO' ? { exitPolicyOverrides: form.exitPolicyOverrides } : {}),
         name: form.name.trim(),
-        templateCode: form.templateCode,
+        symbol: form.symbol.trim().toUpperCase(),
         runMode: form.runMode,
-        llmProfileId: form.llmProfileId ? Number(form.llmProfileId) : null,
         allocatedBudgetUsdt: Number(form.allocatedBudgetUsdt),
-        maxOpenPositions: Number(form.maxOpenPositions),
+        maxOpenPositions: 1,
         maxLeverage: Number(form.maxLeverage),
-        minTotalScore: Number(form.minTotalScore),
-        minFinalRankScore: Number(form.minFinalRankScore),
         maxSingleLossPct: Number(form.maxSingleLossPct),
-        maxDailyLossPct: Number(form.maxDailyLossPct),
+        entryDirection: form.entryDirection,
         directionPreference: form.directionPreference,
-        symbolWhitelist: form.symbolWhitelist,
-        symbolBlacklist: form.symbolBlacklist,
-        systemPrompt: form.systemPrompt,
-        toolCallingEnabled: form.toolCallingEnabled,
-        evalIntervalMinutes: form.evalIntervalMinutes,
+        evalIntervalMinutes: 1,
       });
       notify(form.id ? t('交易 Agent 配置已更新') : t('交易 Agent 已创建'), { type: 'success' });
       setEditorOpen(false);
@@ -358,7 +486,7 @@ export function AgentsPage() {
         notify(t('Agent 已暂停'), { type: 'info' });
       } else {
         await quantApi.startAgent(agent.id);
-        notify(t('Agent 已启动，将在每轮共享扫盘后自动评估'), { type: 'success' });
+        notify(agent.mode === 'SINGLE_SYMBOL' ? t('Agent 已启动，将按固定合约评估开仓条件') : t('Agent 已启动，将在每轮共享扫盘后自动评估'), { type: 'success' });
       }
       await loadAll();
     } catch (error) {
@@ -386,17 +514,21 @@ export function AgentsPage() {
     setSubmitting(true);
     try {
       await quantApi.deleteAgent(agent.id);
+      setAgents((prev) => prev.filter((item) => item.id !== agent.id));
+      setDeleteTarget(null);
       notify(t('交易 Agent 已删除'), { type: 'success' });
       if (selectedTraceAgent?.id === agent.id) {
         setSelectedTraceAgent(null);
         setRuns([]);
       }
-      await loadAll();
+      // 后台静默同步列表，不阻塞弹窗关闭也不触发整页闪烁
+      void (quantApi.agents() as Promise<TradingAgent[]>)
+        .then((list) => { if (Array.isArray(list)) setAgents(list); })
+        .catch(() => undefined);
     } catch (error) {
       notify(error instanceof Error ? error.message : t('删除失败'), { type: 'error' });
     } finally {
       setSubmitting(false);
-      setDeleteTarget(null);
     }
   }
 
@@ -422,6 +554,9 @@ export function AgentsPage() {
                 {t('私有 WS')}: {wsStatus.state}
               </span>
             ) : null}
+            <Button variant="quiet" size="sm" disabled={loadingExitReport} onClick={() => void downloadExitReport()}>
+              {t(loadingExitReport ? '正在生成报告' : '下载成本筛选报告')}
+            </Button>
             <Button variant="primary" size="sm" onClick={openCreate}>
               <Plus size={14} />
               {t('新建 Agent')}
@@ -429,18 +564,6 @@ export function AgentsPage() {
           </div>
         }
       />
-
-      {llmProfiles.length === 0 ? (
-        <div className="mt-4">
-          <Alert severity="warning">
-            {t('尚未配置个人大模型 API（BYOK）。请先前往')}{' '}
-            <Link to="/llm-settings" className="font-semibold underline">
-              {t('大模型 API 设置')}
-            </Link>{' '}
-            {t('添加并启用你的 API Key，随后即可启动或试跑 Agent。')}
-          </Alert>
-        </div>
-      ) : null}
 
       {/* Agent Cards Grid */}
       <div className="mt-6 grid gap-5 lg:grid-cols-2">
@@ -484,19 +607,49 @@ export function AgentsPage() {
                             ? t('MANUAL · 手动确认')
                             : t('AUTO · 自动执行')}
                       </span>
-                      <span className="text-[12px] text-muted">{agent.templateCode}</span>
+                      {agent.activeSymbol ? (
+                        <span className="rounded-full bg-[#D6EE8A] px-2.5 py-0.5 text-[11px] font-semibold text-[#13261B]">
+                          {agent.activeSymbol}
+                        </span>
+                      ) : null}
+                      {agent.activePositionSide ? (
+                        <span className="rounded-full bg-sunken px-2.5 py-0.5 text-[11px] font-semibold text-ink">
+                          {t('持仓中')} · {agent.activePositionSide.toUpperCase()}
+                        </span>
+                      ) : null}
                     </div>
                   </div>
                 </div>
 
-                <div className="mt-5 grid grid-cols-2 gap-3 rounded-[18px] bg-canvas p-3.5 text-[12px] sm:grid-cols-4">
-                  <Metric label={t('分配预算')} value={`${agent.allocatedBudgetUsdt} USDT`} />
-                  <Metric label={t('杠杆 / 持仓')} value={`≤${agent.maxLeverage}x · ${agent.maxOpenPositions}`} />
-                  <Metric label={t('止损 / 日亏')} value={`${agent.maxSingleLossPct}% / ${agent.maxDailyLossPct}%`} />
-                  <Metric label={t('评分门槛')} value={`≥${agent.minTotalScore} / ${agent.minFinalRankScore}`} />
+                <div className="mt-4">
+                  <MiniKlineChart payload={candlesByAgent[agent.id]} symbol={agent.activeSymbol || agent.symbolWhitelist || '—'} />
                 </div>
 
-                {agent.lastSummary ? (
+                <div className="mt-4 grid grid-cols-2 gap-3 rounded-[18px] bg-canvas p-3.5 text-[12px] sm:grid-cols-5">
+                  <Metric label={t('固定保证金')} value={`${agent.allocatedBudgetUsdt} USDT`} />
+                  <Metric
+                    label={t('现有可用保证金')}
+                    value={`${(Number(agent.currentEquityUsdt ?? agent.allocatedBudgetUsdt) + Number(candlesByAgent[agent.id]?.unrealizedPnl ?? 0)).toFixed(2)} USDT`}
+                  />
+                  <Metric
+                    label={t('累计 / 浮动盈亏')}
+                    value={`${Number(agent.cumulativeRealizedPnlUsdt ?? 0) >= 0 ? '+' : ''}${Number(agent.cumulativeRealizedPnlUsdt ?? 0).toFixed(2)} / ${Number(candlesByAgent[agent.id]?.unrealizedPnl ?? 0) >= 0 ? '+' : ''}${Number(candlesByAgent[agent.id]?.unrealizedPnl ?? 0).toFixed(2)}`}
+                  />
+                  <Metric label={t('杠杆 / 止盈止损')} value={`${agent.maxLeverage}x · ${agent.mode === 'SINGLE_SYMBOL' && agent.runMode === 'AUTO' ? t('三档止盈') : 'AI'}`} />
+                  <Metric label={t('手续费')} value={`${Number(agent.cumulativeFeeUsdt ?? 0).toFixed(2)} USDT`} />
+                </div>
+
+                {agent.status === 'ERROR_STOPPED' || agent.lastErrorCode === 'SYMBOL_DELISTED_OR_RESTRICTED' ? (
+                  <div className="mt-4 rounded-[16px] border border-rose-500/40 bg-down-soft px-3.5 py-2.5 text-[12px] leading-5 text-down">
+                    <span className="mr-2 font-semibold">{t('无法交易 · 已自动停止')}</span>
+                    {agent.lastSummary || agent.lastErrorCode}
+                  </div>
+                ) : agent.lastDecision === 'ORDER_ERROR' ? (
+                  <div className="mt-4 rounded-[16px] border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-[12px] leading-5 text-amber-200">
+                    <span className="mr-2 font-semibold text-amber-400">{t('下单受阻')}</span>
+                    {agent.lastSummary || agent.lastErrorCode}
+                  </div>
+                ) : agent.lastSummary ? (
                   <div className="mt-4 rounded-[16px] border border-line bg-canvas/60 px-3.5 py-2.5 text-[12px] leading-5 text-muted">
                     <span className="mr-2 font-semibold text-ink">{agent.lastDecision || '-'}</span>
                     {agent.lastSummary}
@@ -530,6 +683,10 @@ export function AgentsPage() {
                 <Button variant="ghost" size="sm" onClick={() => void loadMemories(agent)}>
                   <BookOpen size={13} />
                   {t('记忆与复盘')}
+                </Button>
+                <Button variant="ghost" size="sm" onClick={() => void loadTrades(agent)}>
+                  <Sliders size={13} />
+                  {t('开仓记录')}
                 </Button>
                 <Button variant="quiet" size="sm" onClick={() => openEdit(agent)}>
                   {t('编辑')}
@@ -634,69 +791,156 @@ export function AgentsPage() {
         </div>
       ) : null}
 
-      {/* Decision Trace Panel */}
+      {/* Decision Trace Modal */}
       {selectedTraceAgent ? (
-        <div className="mt-8 rounded-[24px] border border-line bg-raised p-6">
-          <div className="flex items-center justify-between gap-3">
-            <div>
-              <h2 className="font-serif text-[22px] font-medium text-ink">
-                {selectedTraceAgent.name} · {t('决策追踪时间线')}
-              </h2>
-              <p className="mt-1 text-[13px] text-muted">
-                {t('完整展示每轮「过滤 → 模型判断 → 硬风控 → 执行」四步链路与耗时。')}
-              </p>
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#0B1712]/65 p-4 backdrop-blur-sm">
+          <div className="flex max-h-[85vh] w-full max-w-[880px] flex-col overflow-hidden rounded-[26px] border border-line bg-raised shadow-[0_24px_70px_rgba(0,0,0,0.35)]">
+            <div className="flex items-center justify-between gap-3 border-b border-line px-6 py-4">
+              <div>
+                <h2 className="font-serif text-[22px] font-medium text-ink">
+                  {selectedTraceAgent.name} · {t('决策轨迹')}
+                </h2>
+                <p className="mt-0.5 text-[12px] text-muted">
+                  {t('展示 AI 方向判定、仓位计算与 OKX 下单执行的完整记录。')}
+                </p>
+              </div>
+              <Button variant="ghost" size="sm" onClick={() => setSelectedTraceAgent(null)}>
+                {t('关闭')}
+              </Button>
             </div>
-            <Button variant="ghost" size="sm" onClick={() => setSelectedTraceAgent(null)}>
-              {t('收起')}
-            </Button>
-          </div>
-
-          {loadingRuns ? (
-            <PanelState loading className="mt-6" />
-          ) : runs.length === 0 ? (
-            <p className="mt-6 text-[13px] text-muted">{t('暂无运行记录。点击卡片上的「立即试跑」可马上生成一条完整决策轨迹。')}</p>
-          ) : (
-            <div className="mt-5 space-y-4">
-              {runs.map((run) => (
-                <div key={run.id} className="rounded-[20px] border border-line bg-canvas p-4">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <DecisionBadge decision={run.decision} />
-                      {run.selectedInstId ? (
-                        <span className="text-[13px] font-semibold text-ink">
-                          {run.selectedInstId} {run.selectedDirection ?? ''}
-                        </span>
-                      ) : null}
-                      <span className="text-[12px] text-muted">
-                        v{run.agentVersionNo} · {run.runMode} · {run.llmModel || t('未调用模型')} · {run.elapsedMs}ms
-                      </span>
-                    </div>
-                    <span className="text-[12px] text-faint">{new Date(run.createdAt).toLocaleString()}</span>
-                  </div>
-                  {run.summaryReason ? (
-                    <p className="mt-2 text-[13px] leading-5 text-ink/90">{run.summaryReason}</p>
-                  ) : null}
-                  {run.steps && run.steps.length > 0 ? (
-                    <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
-                      {run.steps.map((step) => (
-                        <div key={`${run.id}-${step.stepNo}`} className="rounded-[14px] border border-line bg-raised p-3">
-                          <div className="flex items-center justify-between text-[11px] font-semibold">
-                            <span className="text-ink">{step.stepNo}. {step.stage}</span>
-                            <span className={cn(
-                              step.status === 'PASSED' ? 'text-up' : step.status === 'SKIPPED' ? 'text-muted' : 'text-down',
-                            )}>
-                              {step.status} · {step.elapsedMs}ms
+            <div className="flex-1 overflow-y-auto p-6">
+              {loadingRuns ? (
+                <PanelState loading />
+              ) : runs.length === 0 ? (
+                <p className="text-[13px] text-muted">{t('暂无运行记录。点击卡片上的「立即试跑」可马上生成一条完整决策轨迹。')}</p>
+              ) : (
+                <div className="space-y-3.5">
+                  {runs.map((run) => (
+                    <div key={run.id} className="rounded-[18px] border border-line bg-canvas p-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <DecisionBadge decision={run.decision} />
+                          {run.selectedInstId ? (
+                            <span className="text-[13px] font-semibold text-ink">
+                              {run.selectedInstId} {run.selectedDirection ?? ''}
                             </span>
-                          </div>
-                          <p className="mt-1.5 text-[12px] leading-5 text-muted">{step.detail}</p>
+                          ) : null}
+                          <span className="text-[12px] text-muted">
+                            v{run.agentVersionNo} · {run.runMode} · {run.llmModel || t('实时引擎')} · {run.elapsedMs}ms
+                          </span>
                         </div>
-                      ))}
+                        <span className="text-[12px] text-faint">{new Date(run.createdAt).toLocaleString()}</span>
+                      </div>
+                      {run.summaryReason ? (
+                        <p className="mt-2 text-[13px] leading-5 text-ink/90">{run.summaryReason}</p>
+                      ) : null}
+                      {run.steps && run.steps.length > 0 ? (
+                        <div className="mt-3 grid gap-2 sm:grid-cols-3">
+                          {run.steps.map((step) => (
+                            <div key={`${run.id}-${step.stepNo}`} className="rounded-[14px] border border-line bg-raised p-3">
+                              <div className="flex items-center justify-between text-[11px] font-semibold">
+                                <span className="text-ink">{step.stepNo}. {step.stage}</span>
+                                <span className={cn(
+                                  step.status === 'PASSED' ? 'text-up' : step.status === 'SKIPPED' ? 'text-muted' : 'text-down',
+                                )}>
+                                  {step.status} · {step.elapsedMs}ms
+                                </span>
+                              </div>
+                              <p className="mt-1.5 text-[12px] leading-5 text-muted">{step.detail}</p>
+                            </div>
+                          ))}
+                        </div>
+                      ) : null}
                     </div>
-                  ) : null}
+                  ))}
                 </div>
-              ))}
+              )}
             </div>
-          )}
+          </div>
+        </div>
+      ) : null}
+
+      {/* Agent Trade Records Modal */}
+      {selectedTradeAgent ? (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#0B1712]/65 p-4 backdrop-blur-sm">
+          <div className="flex max-h-[85vh] w-full max-w-[920px] flex-col overflow-hidden rounded-[26px] border border-line bg-raised shadow-[0_24px_70px_rgba(0,0,0,0.35)]">
+            <div className="flex items-center justify-between gap-3 border-b border-line px-6 py-4">
+              <div>
+                <h2 className="font-serif text-[22px] font-medium text-ink">
+                  {selectedTradeAgent.name} · {t('开仓记录')}
+                </h2>
+                <p className="mt-0.5 text-[12px] text-muted">
+                  {t('记录该 Agent 每笔实时开平仓、保证金、AI 止盈止损与已实现盈亏。')}
+                </p>
+              </div>
+              <Button variant="ghost" size="sm" onClick={() => setSelectedTradeAgent(null)}>
+                {t('关闭')}
+              </Button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-6">
+              {loadingTrades ? (
+                <PanelState loading />
+              ) : tradeRecords.length === 0 ? (
+                <p className="text-[13px] text-muted">{t('暂无开仓记录。启动约 1 分钟后开始评估开仓条件。')}</p>
+              ) : (
+                <div className="space-y-3">
+                  {tradeRecords.map((tr) => (
+                    <div key={tr.id} className="rounded-[18px] border border-line bg-canvas p-4 text-[12px]">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className={cn(
+                            'rounded-full px-2.5 py-0.5 text-[11px] font-semibold',
+                            tr.direction === 'LONG' ? 'bg-emerald-500/15 text-up' : 'bg-rose-500/15 text-down',
+                          )}>
+                            {tr.direction}
+                          </span>
+                          <span className="font-semibold text-ink">{tr.symbol}</span>
+                          <span className={cn(
+                            'rounded-full px-2 py-0.5 text-[11px] font-semibold',
+                            tr.status === 'OPEN' ? 'bg-[#D6EE8A] text-[#13261B]' : 'bg-sunken text-muted',
+                          )}>
+                            {tr.status === 'OPEN' ? t('持仓中') : t('已平仓')}
+                          </span>
+                          <span className="text-muted">{tr.aiModel || 'AI'}</span>
+                        </div>
+                        <span className="text-faint">{new Date(tr.openedAt).toLocaleString()}</span>
+                      </div>
+                      <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-6">
+                        <div><span className="text-muted">{t('保证金 / 杠杆')}: </span><b className="text-ink">{tr.marginUsdt} U · {tr.leverage}x</b></div>
+                        <div><span className="text-muted">{t('张数 / 入场')}: </span><b className="text-ink">{tr.contractSize} @ {tr.entryPrice}</b></div>
+                        <div><span className="text-muted">{t('计划止盈')}: </span><b className="text-up">{[tr.tpPrice, tr.tp2Price, tr.tp3Price].filter((v) => v != null).join(' / ') || '—'}</b></div>
+                        <div><span className="text-muted">{t('计划止损')}: </span><b className="text-down">{tr.slPrice ?? '—'}</b></div>
+                        <div><span className="text-muted">{t('手续费')}: </span><b className="text-ink">{tr.exitPolicyJson && tr.status === 'OPEN' && tr.actualEntryFeeUsdt == null
+                          ? t('等待交易所回读') : `${Number(tr.feeUsdt ?? 0).toFixed(2)} U`}</b></div>
+                        <div>
+                          <span className="text-muted">{t('已实现盈亏')}: </span>
+                          <b className={cn(Number(tr.realizedPnlUsdt ?? 0) >= 0 ? 'text-up' : 'text-down')}>
+                            {tr.realizedPnlUsdt == null ? '-' : `${Number(tr.realizedPnlUsdt) >= 0 ? '+' : ''}${Number(tr.realizedPnlUsdt).toFixed(2)} U`}
+                          </b>
+                        </div>
+                      </div>
+                      {tr.status === 'OPEN' && !tr.orderId?.startsWith('PAPER-') && (
+                        <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-muted">
+                          <span>{t('保护状态')} · {t(protectionLabels[tr.protectionStatus ?? ''] ?? tr.protectionStatus ?? '等待交易所回读')}</span>
+                          <span>{t('已回读止损')} · {tr.confirmedStopPrice ?? '—'}</span>
+                          <span>{t('保护阶段')} · {tr.protectionStage ?? 0}</span>
+                        </div>
+                      )}
+                      <FixedContractExitAudit trade={tr} />
+                      {tr.signalSource && <p className="mt-2 text-muted">
+                        {tr.signalSource === 'RULE' ? t('行情规则信号') : t('AI 原始方向') + ' ' + tr.aiRawDirection}
+                        {tr.aiDirectionMode && <> · {tr.aiDirectionMode === 'REVERSE' ? t('反向 AI') : t('跟随 AI')}</>}
+                        {' · '}{t('实际开仓方向')} {tr.direction}
+                      </p>}
+                      {tr.analysisReason ? (
+                        <p className="mt-2 text-muted">{tr.analysisReason}</p>
+                      ) : null}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
         </div>
       ) : null}
 
@@ -734,128 +978,64 @@ export function AgentsPage() {
             <div className="grid flex-1 overflow-y-auto lg:grid-cols-[minmax(0,1fr)_330px]">
               {/* Left Scrollable Configuration Canvas */}
               <div className="space-y-7 p-6 sm:p-8">
-                {/* 01 Strategy Archetype */}
-                {templates.length > 0 ? (
-                  <section>
-                    <div className="mb-3 flex items-center justify-between">
-                      <span className="text-[11px] font-semibold uppercase tracking-[0.08em] text-muted">
-                        01 · {t('选择策略原型')}
-                      </span>
-                      <span className="text-[12px] text-faint">{t('点击卡片一键填充参数')}</span>
-                    </div>
-                    <div className="grid gap-3 sm:grid-cols-2">
-                      {templates.map((tpl) => {
-                        const selected = form.templateCode === tpl.code;
-                        return (
-                          <button
-                            key={tpl.code}
-                            type="button"
-                            onClick={() => applyTemplate(tpl)}
-                            className={cn(
-                              'group relative rounded-[22px] border p-4 text-left transition-all',
-                              selected
-                                ? 'border-[#16382B] bg-raised shadow-[0_10px_28px_rgba(19,38,27,0.08)] dark:border-[#D6EE8A]'
-                                : 'border-line bg-raised/70 hover:border-line-strong hover:bg-raised',
-                            )}
-                          >
-                            <div className="flex items-start justify-between gap-2">
-                              <div className="text-[14px] font-semibold text-ink">{tpl.title}</div>
-                              <span
-                                className={cn(
-                                  'grid size-5 shrink-0 place-items-center rounded-full transition-colors',
-                                  selected ? 'bg-[#13261B] text-[#D6EE8A] dark:bg-[#D6EE8A] dark:text-[#13261B]' : 'border border-line-strong',
-                                )}
-                              >
-                                {selected ? <Check size={11} strokeWidth={2.8} /> : null}
-                              </span>
-                            </div>
-                            <p className="mt-1.5 text-[12px] leading-5 text-muted">{tpl.description}</p>
-                            <div className="mt-3 flex flex-wrap gap-1.5 text-[11px]">
-                              <span className={cn('rounded-full px-2 py-0.5 font-semibold', selected ? 'bg-[#D6EE8A] text-[#13261B]' : 'bg-sunken text-muted')}>
-                                ≤{tpl.defaultMaxLeverage}x
-                              </span>
-                              <span className="rounded-full bg-sunken px-2 py-0.5 text-muted">
-                                SL {tpl.defaultMaxSingleLossPct}%
-                              </span>
-                              <span className="rounded-full bg-sunken px-2 py-0.5 text-muted">
-                                {t('评分')} ≥{tpl.defaultMinTotalScore}
-                              </span>
-                            </div>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </section>
-                ) : null}
-
-                {/* 02 Identity, Run Mode, Cadence & Model */}
+                {/* 01 Identity, Symbol & Mode */}
                 <section className="rounded-[24px] border border-line bg-raised p-5 sm:p-6">
                   <div className="mb-4 text-[11px] font-semibold uppercase tracking-[0.08em] text-muted">
-                    02 · {t('身份、运行模式与评估节奏')}
+                    01 · {t('单币实时身份与运行模式')}
                   </div>
 
-                  <Field label={t('Agent 名称')}>
-                    <Input
-                      required
-                      placeholder={t('例如：SOL 趋势先锋')}
-                      value={form.name}
-                      onChange={(event) => setForm((c) => ({ ...c, name: event.target.value }))}
-                    />
-                  </Field>
-
-                  <div className="mt-5">
-                    <div className="mb-2 text-[12px] font-medium text-muted">{t('运行模式')}</div>
-                    <div className="grid gap-2 sm:grid-cols-3">
-                      {([
-                        ['PAPER', t('PAPER · 模拟'), t('零资金风险验证')],
-                        ['MANUAL_CONFIRM', t('MANUAL · 审批'), t('生成待确认订单')],
-                        ['AUTO', t('AUTO · 自动'), t('DEMO / LIVE 下单')],
-                      ] as const).map(([val, title, desc]) => (
-                        <button
-                          key={val}
-                          type="button"
-                          onClick={() => setForm((c) => ({ ...c, runMode: val }))}
-                          className={cn(
-                            'rounded-[16px] border px-3.5 py-2.5 text-left transition-all',
-                            form.runMode === val
-                              ? 'border-[#16382B] bg-[#16382B] text-white dark:border-[#D6EE8A] dark:bg-[#D6EE8A] dark:text-[#13261B]'
-                              : 'border-line bg-canvas text-ink hover:border-line-strong',
-                          )}
-                        >
-                          <div className="text-[13px] font-semibold">{title}</div>
-                          <div className={cn('mt-0.5 text-[11px]', form.runMode === val ? 'opacity-80' : 'text-muted')}>{desc}</div>
-                        </button>
-                      ))}
-                    </div>
+                  <div className="grid gap-4 sm:grid-cols-2">
+                    <Field label={t('Agent 名称')}>
+                      <Input
+                        required
+                        placeholder={t('例如：BTC 实时单币 Agent')}
+                        value={form.name}
+                        onChange={(event) => setForm((c) => ({ ...c, name: event.target.value }))}
+                      />
+                    </Field>
+                    <Field label={t('交易合约')} hint={t('例如 BTC-USDT-SWAP，实时 WS 订阅')}>
+                      <Input
+                        required
+                        placeholder="BTC-USDT-SWAP"
+                        value={form.symbol}
+                        onChange={(event) => setForm((c) => ({ ...c, symbol: event.target.value }))}
+                      />
+                    </Field>
                   </div>
 
                   <div className="mt-5 grid gap-5 sm:grid-cols-2">
                     <div>
-                      <div className="mb-2 flex items-center justify-between text-[12px] font-medium text-muted">
-                        <span className="inline-flex items-center gap-1"><Clock size={12} /> {t('评估冷却间隔')}</span>
-                        <span className="rounded-full bg-[#D6EE8A] px-2 py-0.5 text-[10px] font-semibold text-[#13261B]">
-                          {t('省 80%+ 额度')}
-                        </span>
-                      </div>
-                      <div className="grid grid-cols-4 gap-1.5 rounded-full bg-sunken p-1">
-                        {[5, 15, 30, 60].map((mins) => (
+                      <div className="mb-2 text-[12px] font-medium text-muted">{t('运行模式')}</div>
+                      <div className="grid grid-cols-2 gap-2">
+                        {([
+                          ['AUTO', t('AUTO · 自动'), t('模拟盘/实盘自动开平')],
+                          ['PAPER', t('PAPER · 演练'), t('纯内存模拟不下单')],
+                        ] as const).map(([val, title, desc]) => (
                           <button
-                            key={mins}
+                            key={val}
                             type="button"
-                            onClick={() => setForm((c) => ({ ...c, evalIntervalMinutes: mins }))}
+                            onClick={() => setForm((c) => ({ ...c, runMode: val }))}
                             className={cn(
-                              'h-8 rounded-full text-[12px] font-semibold transition-colors',
-                              form.evalIntervalMinutes === mins
-                                ? 'bg-raised text-ink shadow-[0_1px_3px_rgba(19,38,27,0.1)]'
-                                : 'text-muted hover:text-ink',
+                              'rounded-[16px] border px-3.5 py-2.5 text-left transition-all',
+                              form.runMode === val
+                                ? 'border-[#16382B] bg-[#16382B] text-white dark:border-[#D6EE8A] dark:bg-[#D6EE8A] dark:text-[#13261B]'
+                                : 'border-line bg-canvas text-ink hover:border-line-strong',
                             )}
                           >
-                            {mins}m
+                            <div className="text-[13px] font-semibold">{title}</div>
+                            <div className={cn('mt-0.5 text-[11px]', form.runMode === val ? 'opacity-80' : 'text-muted')}>{desc}</div>
                           </button>
                         ))}
                       </div>
                     </div>
 
+                    <Field label={t('开仓方向')}>
+                      <SelectInput aria-label={t('开仓方向')} value={form.entryDirection}
+                        onChange={(event) => setForm((current) => ({ ...current, entryDirection: event.target.value as AgentFormState['entryDirection'] }))}>
+                        <option value="FOLLOW">{t('跟随 AI')}</option>
+                        <option value="REVERSE">{t('反向 AI')}</option>
+                      </SelectInput>
+                    </Field>
                     <div>
                       <div className="mb-2 text-[12px] font-medium text-muted">{t('方向偏好')}</div>
                       <div className="grid grid-cols-3 gap-1.5 rounded-full bg-sunken p-1">
@@ -881,139 +1061,33 @@ export function AgentsPage() {
                       </div>
                     </div>
                   </div>
-
-                  <div className="mt-5">
-                    <div className="mb-2 text-[12px] font-medium text-muted">{t('绑定大模型 API（BYOK）')}</div>
-                    <div className="flex flex-wrap gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setForm((c) => ({ ...c, llmProfileId: '' }))}
-                        className={cn(
-                          'rounded-full border px-3.5 py-1.5 text-[12px] font-medium transition-colors',
-                          form.llmProfileId === ''
-                            ? 'border-accent bg-accent-soft text-accent-ink'
-                            : 'border-line-strong bg-canvas text-muted hover:text-ink',
-                        )}
-                      >
-                        {t('跟随默认启用模型')}
-                      </button>
-                      {llmProfiles.map((p) => (
-                        <button
-                          key={p.id}
-                          type="button"
-                          onClick={() => setForm((c) => ({ ...c, llmProfileId: String(p.id) }))}
-                          className={cn(
-                            'rounded-full border px-3.5 py-1.5 text-[12px] font-medium transition-colors',
-                            form.llmProfileId === String(p.id)
-                              ? 'border-accent bg-accent-soft text-accent-ink'
-                              : 'border-line-strong bg-canvas text-muted hover:text-ink',
-                          )}
-                        >
-                          {p.name} · {p.modelName}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
                 </section>
 
-                {/* 03 Capital & Hard Risk Guardrails */}
+                {/* 02 Fixed Margin, Leverage & TP/SL */}
                 <section className="rounded-[24px] border border-line bg-raised p-5 sm:p-6">
                   <div className="mb-4 flex items-center justify-between">
                     <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-[0.08em] text-muted">
-                      <Sliders size={12} /> 03 · {t('资金与硬风控边界')}
+                      <Sliders size={12} /> 02 · {t('固定保证金与杠杆参数')}
                     </span>
-                    <span className="text-[11px] text-faint">{t('受平台安全上限保护，AI 无法绕过')}</span>
+                    <span className="text-[11px] text-faint">{t('盈利不复利 · 亏损递减 · 亏完自动暂停')}</span>
                   </div>
-                  <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3">
-                    <Field label={t('分配预算 (USDT)')}>
-                      <Input type="number" min="10" step="10" required value={form.allocatedBudgetUsdt} onChange={(e) => setForm((c) => ({ ...c, allocatedBudgetUsdt: e.target.value }))} />
+                  <div className="grid grid-cols-2 gap-3.5">
+                    <Field label={t('固定保证金 (USDT)')} hint={t('每次开仓上限，盈利不复利，亏完自动暂停')}>
+                      <Input type="number" min="10" step="5" required value={form.allocatedBudgetUsdt} onChange={(e) => setForm((c) => ({ ...c, allocatedBudgetUsdt: e.target.value }))} />
                     </Field>
-                    <Field label={t('杠杆上限 (≤100x)')} hint={t('若合约不足目标倍数则自动向下取最大可用倍数')}>
+                    <Field label={t('杠杆倍数 (1–100x)')} hint={t('按保证金 × 杠杆计算名义仓位')}>
                       <Input type="number" min="1" max="100" required value={form.maxLeverage} onChange={(e) => setForm((c) => ({ ...c, maxLeverage: e.target.value }))} />
                     </Field>
-                    <Field label={t('最大持仓 (≤3)')}>
-                      <Input type="number" min="1" max="3" required value={form.maxOpenPositions} onChange={(e) => setForm((c) => ({ ...c, maxOpenPositions: e.target.value }))} />
-                    </Field>
-                    <Field label={t('单笔止损 % (≤5%)')}>
-                      <Input type="number" min="0.2" max="5" step="0.1" required value={form.maxSingleLossPct} onChange={(e) => setForm((c) => ({ ...c, maxSingleLossPct: e.target.value }))} />
-                    </Field>
-                    <Field label={t('综合分门槛')}>
-                      <Input type="number" min="40" max="95" required value={form.minTotalScore} onChange={(e) => setForm((c) => ({ ...c, minTotalScore: e.target.value }))} />
-                    </Field>
-                    <Field label={t('最终排名分门槛')}>
-                      <Input type="number" min="40" max="95" required value={form.minFinalRankScore} onChange={(e) => setForm((c) => ({ ...c, minFinalRankScore: e.target.value }))} />
+                    <Field label={t('单笔可承受亏损上限 (%)')} hint={t('固定合约自动开仓时，按 Agent 当前净值的此比例计算单笔风险预算。')}>
+                      <Input type="number" min="0.2" max="100" step="0.001" required value={form.maxSingleLossPct}
+                        onChange={(e) => setForm((c) => ({ ...c, maxSingleLossPct: e.target.value }))} />
                     </Field>
                   </div>
                 </section>
-
-                {/* 04 Symbols & Strategy Prompt */}
-                <section className="rounded-[24px] border border-line bg-raised p-5 sm:p-6">
-                  <div className="mb-4 text-[11px] font-semibold uppercase tracking-[0.08em] text-muted">
-                    04 · {t('标的偏好与交易风格 Prompt')}
-                  </div>
-                  <div className="grid gap-4 sm:grid-cols-2">
-                    <Field label={t('币种白名单（留空扫描全市场）')}>
-                      <Input placeholder="BTC, ETH, SOL" value={form.symbolWhitelist} onChange={(e) => setForm((c) => ({ ...c, symbolWhitelist: e.target.value }))} />
-                    </Field>
-                    <Field label={t('币种黑名单（可选）')}>
-                      <Input placeholder="DOGE, PEPE" value={form.symbolBlacklist} onChange={(e) => setForm((c) => ({ ...c, symbolBlacklist: e.target.value }))} />
-                    </Field>
-                  </div>
-
-                  <div className="mt-4">
-                    <div className="mb-2 text-[12px] font-medium text-muted">{t('快捷纪律标签（点击追加到 Prompt）')}</div>
-                    <div className="flex flex-wrap gap-1.5">
-                      {PROMPT_DISCIPLINE_CHIPS.map((chip) => (
-                        <button
-                          key={chip}
-                          type="button"
-                          onClick={() => setForm((c) => ({
-                            ...c,
-                            systemPrompt: c.systemPrompt.includes(chip)
-                              ? c.systemPrompt
-                              : `${c.systemPrompt.trim()}${c.systemPrompt.trim() ? '\n- ' : '- '}${chip}`,
-                          }))}
-                          className="rounded-full border border-line-strong bg-canvas px-3 py-1 text-[11px] text-muted transition-colors hover:border-accent hover:text-ink"
-                        >
-                          + {t(chip)}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <Field className="mt-4" label={t('交易风格 Prompt')}>
-                    <textarea
-                      rows={8}
-                      className="w-full rounded-[16px] border border-line-strong bg-canvas p-3.5 text-[13px] leading-6 text-ink focus:outline focus:outline-2 focus:outline-accent"
-                      value={form.systemPrompt}
-                      onChange={(event) => setForm((c) => ({ ...c, systemPrompt: event.target.value }))}
-                    />
-                  </Field>
-
-                  <div className="mt-4 flex items-center justify-between gap-4 rounded-[16px] bg-canvas px-4 py-3">
-                    <div>
-                      <div className="text-[13px] font-semibold text-ink">{t('受控只读工具查证')}</div>
-                      <div className="text-[11px] text-muted">{t('决策前最多 2 步查盘口深度与历史记录，严禁暴露下单工具')}</div>
-                    </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={form.toolCallingEnabled}
-                      onClick={() => setForm((c) => ({ ...c, toolCallingEnabled: !c.toolCallingEnabled }))}
-                      className={cn(
-                        'relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors',
-                        form.toolCallingEnabled ? 'bg-[#16382B] dark:bg-[#D6EE8A]' : 'bg-line-strong',
-                      )}
-                    >
-                      <span
-                        className={cn(
-                          'inline-block size-4 rounded-full bg-white transition-transform dark:bg-[#102016]',
-                          form.toolCallingEnabled ? 'translate-x-6' : 'translate-x-1',
-                        )}
-                      />
-                    </button>
-                  </div>
-                </section>
+                {form.runMode === 'AUTO' && (
+                  <ExitPolicyEditor symbol={form.symbol} overrides={form.exitPolicyOverrides}
+                    onChange={(exitPolicyOverrides) => setForm((current) => ({ ...current, exitPolicyOverrides }))} />
+                )}
               </div>
 
               {/* Right Sticky Atmospheric Preview Card */}
@@ -1033,46 +1107,34 @@ export function AgentsPage() {
                       <ShieldCheck size={12} />
                       {form.runMode}
                     </span>
-                    <span className="text-[11px] text-white/60">{form.templateCode}</span>
+                    <span className="text-[11px] text-white/60">{t('实时单币连续模式')}</span>
                   </div>
 
                   <h3 className="mt-4 font-serif text-[26px] font-normal leading-8 text-white">
                     {form.name.trim() || t('未命名 Agent')}
                   </h3>
                   <p className="mt-1 text-[12px] text-white/65">
-                    {form.symbolWhitelist.trim()
-                      ? `${t('专注标的')} · ${form.symbolWhitelist.toUpperCase()}`
-                      : t('全市场共享扫盘 · 精选 Top 3')}
+                    {t('绑定合约')} · {(form.symbol.trim() || 'BTC-USDT-SWAP').toUpperCase()}
                   </p>
 
                   <div className="mt-6 space-y-3 rounded-[20px] border border-white/12 bg-white/[0.07] p-4 text-[12px] backdrop-blur-sm">
                     <div className="flex justify-between">
-                      <span className="text-white/60">{t('分配预算')}</span>
+                      <span className="text-white/60">{t('固定保证金')}</span>
                       <span className="font-semibold text-white">{form.allocatedBudgetUsdt || 0} USDT</span>
                     </div>
                     <div className="flex justify-between">
-                      <span className="text-white/60">{t('杠杆 / 持仓上限')}</span>
-                      <span className="font-semibold text-white">≤{form.maxLeverage}x · {form.maxOpenPositions}</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="text-white/60">{t('单笔止损 / 评分')}</span>
-                      <span className="font-semibold text-white">{form.maxSingleLossPct}% · ≥{form.minTotalScore}</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="text-white/60">{t('评估冷却间隔')}</span>
-                      <span className="font-semibold text-[#D6EE8A]">{form.evalIntervalMinutes}m</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="text-white/60">{t('预估日均 Token')}</span>
+                      <span className="text-white/60">{t('杠杆 / 名义仓位')}</span>
                       <span className="font-semibold text-white">
-                        {form.symbolWhitelist.trim()
-                          ? '~0.02–0.06M'
-                          : form.evalIntervalMinutes >= 30
-                            ? '~0.02–0.05M'
-                            : form.evalIntervalMinutes >= 15
-                              ? '~0.04–0.09M'
-                              : '~0.10–0.25M'}
+                        {form.maxLeverage}x · ~{(Number(form.allocatedBudgetUsdt || 0) * Number(form.maxLeverage || 1)).toFixed(0)} USDT
                       </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-white/60">{t('止盈 / 止损')}</span>
+                      <span className="font-semibold text-[#D6EE8A]">{form.runMode === 'AUTO' ? t('三档止盈和分段止损') : t('AI 实时动态分析')}</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-white/60">{t('开仓节奏')}</span>
+                      <span className="font-semibold text-[#D6EE8A]">{t('启动约 1 分钟后评估 · 平仓后重新评估')}</span>
                     </div>
                   </div>
                 </div>
@@ -1104,6 +1166,7 @@ export function AgentsPage() {
         title={t('删除交易 Agent')}
         content={deleteTarget ? `${t('确认删除 Agent「')}${deleteTarget.name}${t('」？历史订单不受影响，但该 Agent 配置将被移除。')}` : ''}
         confirmLabel={t('删除')}
+        pendingLabel={t('删除中...')}
         cancelLabel={t('返回')}
         tone="warning"
         pending={submitting}
@@ -1148,16 +1211,83 @@ function StatusBadge({ status }: { status: TradingAgent['status'] }) {
 
 function DecisionBadge({ decision }: { decision: string }) {
   const cls =
-    decision === 'PAPER_TRADE'
+    decision === 'OPEN_LONG' || decision === 'PAPER_TRADE'
       ? 'bg-[#D6EE8A] text-[#13261B]'
-      : decision === 'MANUAL_ORDER_CREATED' || decision === 'AUTO_ORDER_EXECUTED'
+      : decision === 'OPEN_SHORT' || decision === 'MANUAL_ORDER_CREATED' || decision === 'AUTO_ORDER_EXECUTED'
         ? 'bg-[#16382B] text-[#F7FAF4]'
-        : decision === 'SKIP'
+        : decision === 'CLOSED' || decision === 'SKIP'
           ? 'bg-sunken text-muted'
           : 'bg-down-soft text-down';
   return (
     <span className={cn('inline-flex rounded-full px-2.5 py-0.5 text-[11px] font-semibold', cls)}>
       {decision}
     </span>
+  );
+}
+
+function MiniKlineChart({ payload, symbol }: { payload?: AgentCandlePayload; symbol: string }) {
+  const bars = payload?.candles ?? [];
+  const lastPrice = payload?.lastPrice;
+  const changePct = payload?.changePct ?? 0;
+
+  if (bars.length < 2) {
+    return (
+      <div className="flex h-[108px] items-center justify-between rounded-[16px] border border-line bg-canvas px-4 text-[12px] text-muted">
+        <span>{symbol} · 1m K线加载中...</span>
+        {lastPrice != null ? <span className="font-semibold text-ink">{Number(lastPrice).toLocaleString()}</span> : null}
+      </div>
+    );
+  }
+
+  const width = 420;
+  const height = 84;
+  const padY = 6;
+  const highs = bars.map((b) => Number(b.h));
+  const lows = bars.map((b) => Number(b.l));
+  const maxP = Math.max(...highs);
+  const minP = Math.min(...lows);
+  const span = Math.max(maxP - minP, maxP * 0.0005, 1e-8);
+  const stepX = width / bars.length;
+  const bodyW = Math.max(2, Math.min(6, stepX * 0.65));
+  const yOf = (p: number) => padY + ((maxP - p) / span) * (height - padY * 2);
+
+  return (
+    <div className="rounded-[16px] border border-line bg-canvas p-3">
+      <div className="mb-1.5 flex items-center justify-between text-[11px]">
+        <div className="flex items-center gap-2">
+          <span className="font-semibold text-ink">{payload?.symbol || symbol}</span>
+          <span className="text-muted">1m</span>
+          {lastPrice != null ? (
+            <span className="font-mono font-semibold text-ink">{Number(lastPrice).toLocaleString()}</span>
+          ) : null}
+          <span className={cn('font-semibold', Number(changePct) >= 0 ? 'text-up' : 'text-down')}>
+            {Number(changePct) >= 0 ? '+' : ''}{Number(changePct).toFixed(2)}%
+          </span>
+        </div>
+        <span className="font-mono text-[10px] text-faint">
+          H {maxP.toLocaleString()} · L {minP.toLocaleString()}
+        </span>
+      </div>
+      <svg viewBox={`0 0 ${width} ${height}`} className="h-[84px] w-full overflow-visible">
+        {bars.map((b, idx) => {
+          const o = Number(b.o);
+          const h = Number(b.h);
+          const l = Number(b.l);
+          const c = Number(b.c);
+          const up = c >= o;
+          const color = up ? '#16a34a' : '#e11d48';
+          const cx = idx * stepX + stepX / 2;
+          const yTop = yOf(Math.max(o, c));
+          const yBot = yOf(Math.min(o, c));
+          const bodyH = Math.max(1.5, yBot - yTop);
+          return (
+            <g key={b.ts ?? idx}>
+              <line x1={cx} y1={yOf(h)} x2={cx} y2={yOf(l)} stroke={color} strokeWidth={1} opacity={0.85} />
+              <rect x={cx - bodyW / 2} y={yTop} width={bodyW} height={bodyH} fill={color} rx={0.8} />
+            </g>
+          );
+        })}
+      </svg>
+    </div>
   );
 }

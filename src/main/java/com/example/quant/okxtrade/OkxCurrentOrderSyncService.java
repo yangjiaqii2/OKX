@@ -15,12 +15,15 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.beans.factory.annotation.Autowired;
 
 @Service
 public class OkxCurrentOrderSyncService {
+    private static final Logger log = LoggerFactory.getLogger(OkxCurrentOrderSyncService.class);
     private static final List<String> ACTIVE_ENTRY_STATUSES = List.of(
             "SUBMITTED", "PROTECTION_SUBMITTED", "PARTIALLY_FILLED", "OPEN", "RECONCILING",
             "ALGO_EFFECTIVE", "ALGO_PARTIALLY_EFFECTIVE"
@@ -35,6 +38,8 @@ public class OkxCurrentOrderSyncService {
     private final TradeOrderRepository tradeOrderRepository;
     private final Set<String> reconciledTerminalFillOrderIds = ConcurrentHashMap.newKeySet();
     private TradeFillLedgerService fillLedgerService;
+    @Autowired
+    private com.example.quant.agent.platform.SingleSymbolTradeRecordRepository singleSymbolTrades;
 
     public OkxCurrentOrderSyncService(OkxCurrentOrderService currentOrderService,
                                       TradeOrderRepository tradeOrderRepository) {
@@ -64,14 +69,16 @@ public class OkxCurrentOrderSyncService {
             List<com.example.quant.account.dto.PositionSummary> activeEntryExposures = new ArrayList<>();
             int upserted = 0;
             for (OkxCurrentOrderView order : normalOrders) {
-                if (upsert(order)) upserted++;
+                if (!isSingleSymbolOrderView(order) && upsert(order)) upserted++;
                 addInstId(activeInstIds, order.instId());
                 addText(activeOkxOrderIds, order.ordId());
                 addText(activeClientOrderIds, order.clOrdId());
-                addEntryExposure(activeEntryExposures, order);
+                if (!isSingleSymbolOrderView(order)) {
+                    addEntryExposure(activeEntryExposures, order);
+                }
             }
             for (OkxCurrentOrderView order : algoOrders) {
-                if (upsert(order)) upserted++;
+                if (!isSingleSymbolOrderView(order) && upsert(order)) upserted++;
                 addInstId(activeInstIds, order.instId());
                 addText(activeOkxOrderIds, order.algoId());
                 addText(activeClientOrderIds, order.algoClOrdId());
@@ -86,8 +93,21 @@ public class OkxCurrentOrderSyncService {
             return new SyncResult(normalOrders.size(), algoOrders.size(), upserted, false, reconciliationError,
                     new ArrayList<>(activeInstIds), activeEntryExposures);
         } catch (RuntimeException ex) {
+            log.error("OKX current order sync failed: {}", ex.getMessage(), ex);
             return new SyncResult(0, 0, 0, true, compact(ex.getMessage()), List.of());
         }
+    }
+
+    private static boolean isSingleSymbolOrderView(OkxCurrentOrderView order) {
+        if (order == null) return false;
+        return isSingleSymbolClientId(order.clOrdId()) || isSingleSymbolClientId(order.algoClOrdId());
+    }
+
+    private static boolean isSingleSymbolClientId(String cid) {
+        if (!hasText(cid)) return false;
+        String upper = cid.trim().toUpperCase();
+        return upper.startsWith("SS") || upper.startsWith("ASS")
+                || upper.startsWith("SP") || upper.startsWith("CLOSE");
     }
 
     private int reconcileTerminalFills() {
@@ -103,6 +123,7 @@ public class OkxCurrentOrderSyncService {
             }
             for (TradeOrderEntity entry : rows) {
                 if (entry == null || !ownedByCurrentUser(entry) || entry.isReduceOnly()
+                        || isSingleSymbolAgentOrder(entry)
                         || !hasText(entry.getOkxOrdId()) || nonNull(entry.getFilledSize()).signum() <= 0
                         || entry.getUpdatedAt() == null || entry.getUpdatedAt().isBefore(cutoff)
                         || reconciledTerminalFillOrderIds.contains(entry.getOkxOrdId())) {
@@ -128,18 +149,43 @@ public class OkxCurrentOrderSyncService {
     private int reconciliationRequired() {
         List<TradeOrderEntity> rows = tradeOrderRepository.findByStatus("RECONCILING");
         int count = rows == null ? 0 : (int) rows.stream()
-                .filter(OkxCurrentOrderSyncService::ownedByCurrentUser).count();
+                .filter(OkxCurrentOrderSyncService::ownedByCurrentUser)
+                .filter(row -> !isSingleSymbolAgentOrder(row))
+                .count();
         for (String status : List.of("ALGO_EFFECTIVE", "ALGO_PARTIALLY_EFFECTIVE")) {
             List<TradeOrderEntity> effective = tradeOrderRepository.findByStatus(status);
             if (effective != null) {
                 count += (int) effective.stream()
                         .filter(OkxCurrentOrderSyncService::ownedByCurrentUser)
+                        .filter(row -> !isSingleSymbolAgentOrder(row))
                         .filter(row -> hasPendingDetail(row)
                                 || !LedgerCompleteness.COMPLETE.name().equals(row.getPnlCompleteness()))
                         .count();
             }
         }
         return count;
+    }
+
+    private boolean isSingleSymbolAgentOrder(TradeOrderEntity row) {
+        if (row == null) {
+            return false;
+        }
+        String cid = row.getClOrdId();
+        if (!hasText(cid)) {
+            return false;
+        }
+        String upper = cid.trim().toUpperCase();
+        // 手动平仓单（无论是否带 MANUAL_CLOSE 计划号）均由平仓服务自行结算，不参与旧生命周期对账
+        if (upper.startsWith("CLOSE")) {
+            return true;
+        }
+        if (row.getTradePlanId() != null) {
+            return false;
+        }
+        if (upper.startsWith("SP") && singleSymbolTrades != null) {
+            return singleSymbolTrades.countOwnedProtection(cid, currentUsername(), row.getInstId(), row.getPosSide(), row.getSide()) == 1;
+        }
+        return upper.startsWith("ASS") || upper.startsWith("SS") || upper.startsWith("CLOSE");
     }
 
     private boolean upsert(OkxCurrentOrderView order) {
@@ -207,13 +253,17 @@ public class OkxCurrentOrderSyncService {
                 }
                 boolean stillLive = (hasOkxId && activeOkxOrderIds.contains(entry.getOkxOrdId()))
                         || (hasClientId && activeClientOrderIds.contains(entry.getClOrdId()));
+                if (!stillLive && isSingleSymbolAgentOrder(entry)) {
+                    continue;
+                }
                 if (!stillLive) {
                     reconcileMissing(entry);
                     entry.setUpdatedAt(now);
                     tradeOrderRepository.save(entry);
                 }
                 if (hasPendingDetail(entry) && !"RECONCILING".equals(entry.getStatus())
-                        && !isEffective(entry.getOkxState())) pendingDetails++;
+                        && !isEffective(entry.getOkxState())
+                        && !isSingleSymbolAgentOrder(entry)) pendingDetails++;
             }
         }
         return pendingDetails;
@@ -231,7 +281,7 @@ public class OkxCurrentOrderSyncService {
                 markReconciling(entry, "ORDER_DETAILS_UNAVAILABLE");
                 return;
             }
-            if (fillLedgerService != null && nonNull(detail.filledSize()).signum() > 0) {
+            if (fillLedgerService != null && nonNull(detail.filledSize()).signum() > 0 && !isSingleSymbolAgentOrder(entry)) {
                 currentOrderService.fills(entry.getInstId(), entry.getOkxOrdId())
                         .forEach(fill -> fillLedgerService.record(entry, fill));
             }
@@ -271,6 +321,11 @@ public class OkxCurrentOrderSyncService {
             if (!isEffective(detail.state())) {
                 entry.setPnlCompleteness(LedgerCompleteness.UNKNOWN.name());
                 entry.setErrorMessage(hasText(detail.failCode()) ? "OKX_ALGO_FAIL_CODE:" + detail.failCode() : null);
+                return;
+            }
+            if (isSingleSymbolAgentOrder(entry)) {
+                entry.setPnlCompleteness(LedgerCompleteness.COMPLETE.name());
+                entry.setErrorMessage(null);
                 return;
             }
             reconcileAlgoChildren(entry, detail);

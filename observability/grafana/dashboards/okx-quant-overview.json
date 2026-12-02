@@ -1,0 +1,71 @@
+{
+  "uid": "okx-quant-overview",
+  "title": "OKX Quant Assistant - Observability Overview",
+  "tags": ["okx", "quant", "trading"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Scan Funnel (Universe -> HardFilter -> Scored -> RiskPassed)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        { "expr": "quant_scan_funnel", "legendFormat": "{{stage}}" }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Scan Round Duration (p50 / p95 / p99)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "targets": [
+        { "expr": "histogram_quantile(0.50, sum(rate(quant_scan_duration_seconds_bucket[15m])) by (le))", "legendFormat": "p50" },
+        { "expr": "histogram_quantile(0.95, sum(rate(quant_scan_duration_seconds_bucket[15m])) by (le))", "legendFormat": "p95" },
+        { "expr": "histogram_quantile(0.99, sum(rate(quant_scan_duration_seconds_bucket[15m])) by (le))", "legendFormat": "p99" }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "bargauge",
+      "title": "Top Rejection Reasons (1h)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "targets": [
+        { "expr": "topk(10, sum by (reason) (increase(quant_scan_rejections_total[1h])))", "legendFormat": "{{reason}}" }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "OKX REST Rate Limit Hits (429 / 50011) & Request Outcomes",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "targets": [
+        { "expr": "sum by (group, code) (rate(okx_rest_rate_limit_hit_total[5m]))", "legendFormat": "limit {{group}} {{code}}" },
+        { "expr": "sum by (group, outcome) (rate(okx_rest_requests_total[5m]))", "legendFormat": "req {{group}} {{outcome}}" }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Order Submit Latency (p50 / p95 / p99 ms)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
+      "targets": [
+        { "expr": "histogram_quantile(0.50, sum(rate(quant_order_submit_latency_seconds_bucket[15m])) by (le)) * 1000", "legendFormat": "p50 ms" },
+        { "expr": "histogram_quantile(0.95, sum(rate(quant_order_submit_latency_seconds_bucket[15m])) by (le)) * 1000", "legendFormat": "p95 ms" },
+        { "expr": "histogram_quantile(0.99, sum(rate(quant_order_submit_latency_seconds_bucket[15m])) by (le)) * 1000", "legendFormat": "p99 ms" }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Entry Slippage (bps) & Resilience4j Circuit Breaker State",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
+      "targets": [
+        { "expr": "rate(quant_order_slippage_bps_sum[15m]) / clamp_min(rate(quant_order_slippage_bps_count[15m]), 1)", "legendFormat": "avg slippage bps" },
+        { "expr": "resilience4j_circuitbreaker_state", "legendFormat": "cb {{name}} {{state}}" }
+      ]
+    }
+  ]
+}

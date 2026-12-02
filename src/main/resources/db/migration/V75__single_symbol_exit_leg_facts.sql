@@ -1,0 +1,17 @@
+ALTER TABLE single_symbol_protection_leg ADD COLUMN order_type VARCHAR(16);
+ALTER TABLE single_symbol_protection_leg ADD COLUMN exchange_order_id VARCHAR(64);
+ALTER TABLE single_symbol_protection_leg ADD COLUMN target_price DECIMAL(32,16);
+ALTER TABLE single_symbol_protection_leg ADD COLUMN requested_price DECIMAL(32,16);
+ALTER TABLE single_symbol_protection_leg ADD COLUMN requested_size DECIMAL(32,16);
+ALTER TABLE single_symbol_protection_leg ADD COLUMN avg_fill_price DECIMAL(32,16);
+ALTER TABLE single_symbol_protection_leg ADD COLUMN signed_fee_usdt DECIMAL(32,16);
+ALTER TABLE single_symbol_protection_leg ADD COLUMN exchange_state VARCHAR(32);
+ALTER TABLE single_symbol_protection_leg ADD COLUMN fallback_reason VARCHAR(64);
+ALTER TABLE single_symbol_protection_leg ADD COLUMN reference_price DECIMAL(32,16);
+ALTER TABLE single_symbol_protection_leg ADD COLUMN child_order_ids TEXT;
+ALTER TABLE single_symbol_protection_leg ADD COLUMN child_fill_sizes TEXT;
+ALTER TABLE single_symbol_protection_leg ADD COLUMN amend_attempts INT NOT NULL DEFAULT 0;
+ALTER TABLE single_symbol_protection_leg ADD COLUMN amend_retry_at BIGINT;
+ALTER TABLE single_symbol_protection_leg ADD COLUMN amend_error VARCHAR(128);
+ALTER TABLE single_symbol_protection_leg ADD COLUMN amend_request VARCHAR(100);
+ALTER TABLE single_symbol_protection_leg ADD COLUMN execution_complete BOOLEAN NOT NULL DEFAULT FALSE;

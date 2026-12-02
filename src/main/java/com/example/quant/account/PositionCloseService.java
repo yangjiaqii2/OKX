@@ -6,6 +6,7 @@ import com.example.quant.agent.event.TradeEventService;
 import com.example.quant.agent.event.TradeEventType;
 import com.example.quant.agent.execution.AutoTradeRecordRepository;
 import com.example.quant.auth.AuthUserContext;
+import com.example.quant.agent.platform.SingleSymbolManualClose;
 import com.example.quant.common.PageResult;
 import com.example.quant.okxtrade.OkxApiRejectedException;
 import com.example.quant.okxtrade.OkxTradeAdapter;
@@ -51,6 +52,19 @@ public class PositionCloseService {
     private final PendingOrderService pendingOrderService;
     private final AutoTradeRecordRepository autoTradeRecordRepository;
     private final TradeEventService tradeEventService;
+    @Autowired
+    private SingleSymbolManualClose singleSymbolManualClose;
+    private PositionReconciliationService positionReconciliationService;
+    private com.example.quant.system.TradingReadinessService tradingReadinessService;
+
+    @Autowired(required = false)
+    void configureReconciliation(
+            PositionReconciliationService positionReconciliationService,
+            com.example.quant.system.TradingReadinessService tradingReadinessService
+    ) {
+        this.positionReconciliationService = positionReconciliationService;
+        this.tradingReadinessService = tradingReadinessService;
+    }
 
     public PositionCloseService(PositionSnapshotService positionSnapshotService, OkxTradeAdapter okxTradeAdapter) {
         this(positionSnapshotService, okxTradeAdapter, null, null, null);
@@ -87,6 +101,14 @@ public class PositionCloseService {
         if (!hasText(instId)) {
             throw new IllegalArgumentException("平仓合约不能为空");
         }
+        if (singleSymbolManualClose != null) {
+            String owner = AuthUserContext.currentUsername().orElse(OkxCredentialStore.SYSTEM_USER);
+            return singleSymbolManualClose.withManualCloseAccount(owner, instId, () -> submitManualClose(instId, posSide, marginMode));
+        }
+        return submitManualClose(instId, posSide, marginMode);
+    }
+
+    private OrderExecutionResult submitManualClose(String instId, String posSide, String marginMode) {
         List<PositionSummary> matching = positionSnapshotService.positions().stream()
                 .filter(item -> item != null && (!hasText(marginMode) || marginMode.equalsIgnoreCase(marginModeOrCross(item))))
                 .filter(item -> PositionSideMatcher.matches(instId, posSide, null, item))
@@ -107,6 +129,7 @@ public class PositionCloseService {
         String closeClOrdId = closeClientOrderId();
         ClosePositionRecordEntity record = createCloseIntent(position, closePosSide, closeMarginMode, closeClOrdId);
         Optional<PendingOrder> boundOrder = bindAutoTradeReference(record, position);
+        if (singleSymbolManualClose != null) singleSymbolManualClose.bindAndPause(record, position, boundOrder.isPresent());
         boundOrder.ifPresent(okxTradeAdapter::settleEntryBeforeClose);
         boundOrder.map(PendingOrder::tradePlanId).map(UUID::toString).ifPresent(record::setTradePlanId);
         save(record);
@@ -115,9 +138,20 @@ public class PositionCloseService {
                     position.instId(), position.posSide(), closeMarginMode, closeClOrdId,
                     TradingOperationContext.of(TradingOperationType.CLOSE_POSITION,
                             record.getUserName(), record.getPendingOrderId(),
-                            boundOrder.map(PendingOrder::tradePlanId).map(UUID::toString).orElse(null))
+                            boundOrder.map(PendingOrder::tradePlanId).map(UUID::toString).orElse("MANUAL_CLOSE"))
                             .withDirection(closePosSide));
             record.setCloseOrderId(result.externalOrderId());
+            if (positionReconciliationService != null) {
+                try {
+                    PositionReconciliationService.Result rec = positionReconciliationService.reconcile();
+                    if (tradingReadinessService != null && rec.unmanagedPositions() == 0) {
+                        tradingReadinessService.updateStartup(
+                                com.example.quant.system.TradingEngineState.READY, "MANUAL_CLOSE_RECONCILED");
+                    }
+                } catch (Exception recEx) {
+                    log.warn("Post-manual-close reconciliation warning: {}", recEx.getMessage());
+                }
+            }
             record.setStatus("CLOSE_SUBMITTED");
             record.setRequestSent(true);
             record.setErrorClass(null);

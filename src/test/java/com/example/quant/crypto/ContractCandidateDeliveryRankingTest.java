@@ -22,16 +22,18 @@ import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 /**
  * 交付候选的排序职责。
  *
- * <p>深度分析产出的候选数量（deepAnalysisLimit，默认 30）远大于交付上限
- * （topCandidateLimit，默认 10）。本测试锁住：<b>截断发生前必须先做交易资格判断</b>，
+ * <p>深度分析产出的候选数量（deepAnalysisLimit）可以超过交付上限
+ * （topCandidateLimit，默认 20）。本测试锁住：<b>截断发生前必须先做交易资格判断</b>，
  * 否则"仅可观察、当前不可交易"的候选会把合法交易候选挤出交付列表，
  * 而下游 {@code AutoTradeService} 只能看到交付列表。
  *
- * <p>入围依据 = 交易资格 + V2 rankingScore；排序依据 = 同一把尺子；
+ * <p>入围依据 = 交易资格 + V2 排名分与流动性；排序依据 = 同一把尺子；
  * 硬门控仍然留在下游，本层不做任何放行。
  */
 class ContractCandidateDeliveryRankingTest {
@@ -70,7 +72,6 @@ class ContractCandidateDeliveryRankingTest {
     @DisplayName("交付数量仍然受 topCandidateLimit 限制，不因资格优先而扩容")
     void deliveredListStillRespectsTopCandidateLimit() {
         AgentProperties properties = new AgentProperties();
-        properties.setTopCandidateLimit(10);
 
         List<ContractCandidate> candidates = new ArrayList<>();
         for (int i = 0; i < 30; i++) {
@@ -80,7 +81,7 @@ class ContractCandidateDeliveryRankingTest {
         List<ContractCandidate> delivered = OkxContractScanner.rankForDelivery(
                 candidates, uniformScores(candidates), properties);
 
-        assertThat(delivered).hasSize(10);
+        assertThat(delivered).hasSize(20);
     }
 
     @Test
@@ -103,6 +104,36 @@ class ContractCandidateDeliveryRankingTest {
 
         assertThat(delivered).extracting(ContractCandidate::instId)
                 .containsExactly("HIGH-USDT-SWAP", "MID-USDT-SWAP", "LOW-USDT-SWAP");
+    }
+
+    @ParameterizedTest
+    @CsvSource({"78,false", "80,true"})
+    void liquidityCanChangeTheTwentiethPlaceWithinOneTier(int challengerLiquidity, boolean challengerWins) {
+        var candidates = new ArrayList<ContractCandidate>();
+        var scores = new LinkedHashMap<String, V2SelectionScoreResult>();
+        for (int i = 0; i < 19; i++) {
+            var leader = eligibleCandidate("LEAD" + i + "-USDT-SWAP");
+            candidates.add(leader);
+            scores.put(leader.instId(), score("90"));
+        }
+        var incumbent = tradableWithLiquidity("INCUMBENT-USDT-SWAP", 60);
+        var challenger = tradableWithLiquidity("CHALLENGER-USDT-SWAP", challengerLiquidity);
+        candidates.add(incumbent);
+        candidates.add(challenger);
+        scores.put(incumbent.instId(), score("71"));
+        scores.put(challenger.instId(), score("70"));
+        var observer = ineligibleCandidate("OBSERVE-USDT-SWAP");
+        candidates.add(observer);
+        scores.put(observer.instId(), score("100"));
+
+        var delivered = OkxContractScanner.rankForDelivery(candidates, scores, new AgentProperties());
+        assertThat(delivered).hasSize(20).doesNotContain(observer);
+        assertThat(delivered.get(19)).isEqualTo(challengerWins ? challenger : incumbent);
+    }
+
+    private static ContractCandidate tradableWithLiquidity(String instId, int liquidity) {
+        return candidate(instId, ContractSignalType.STRONG_LONG, "AUTO_TRADE_ALLOWED",
+                80, new ContractFactorScore(80, 80, 80, 80, 80, 80, 80), new BigDecimal("2.5"), liquidity);
     }
 
     @Test
@@ -337,6 +368,12 @@ class ContractCandidateDeliveryRankingTest {
     private static ContractCandidate candidate(String instId, ContractSignalType signalType, String action,
                                                int score, ContractFactorScore factorScore,
                                                BigDecimal riskReward) {
+        return candidate(instId, signalType, action, score, factorScore, riskReward, 80);
+    }
+
+    private static ContractCandidate candidate(String instId, ContractSignalType signalType, String action,
+                                               int score, ContractFactorScore factorScore,
+                                               BigDecimal riskReward, int liquidity) {
         ContractKlineAnalysis kline = new ContractKlineAnalysis(
                 "UP", "UP", "UP", "BULLISH", "STRENGTHENING", BigDecimal.valueOf(60),
                 BigDecimal.valueOf(25), "HIGHER_HIGH_HIGHER_LOW", "READY", BigDecimal.valueOf(1.5),
@@ -351,7 +388,7 @@ class ContractCandidateDeliveryRankingTest {
                 DirectionBias.BULLISH, DirectionBias.BULLISH, RiskLevel.LOW, List.of(), List.of(), NOW,
                 signalType, action, "LIMIT", new BigDecimal("5"), new BigDecimal("0.02"),
                 new BigDecimal("3"), BigDecimal.valueOf(80),
-                new ContractScoreBreakdown(80, 80, 80, 80, 80, 80, 80), kline,
+                new ContractScoreBreakdown(80, 80, liquidity, 80, 80, 80, 80), kline,
                 ContractNewsRiskAnalysis.low(), null, null, null, new BigDecimal("0.5"), "FRESH",
                 null, null, null, null);
     }

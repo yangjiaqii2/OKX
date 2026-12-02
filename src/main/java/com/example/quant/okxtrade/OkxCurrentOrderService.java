@@ -32,13 +32,62 @@ public class OkxCurrentOrderService {
     }
 
     public List<OkxCurrentOrderView> currentAlgoOrders() {
-        Map<String, String> payload = new LinkedHashMap<>();
-        payload.put("instType", "SWAP");
-        payload.put("ordType", "conditional");
-        JsonNode data = data(okxOrderGateway.currentAlgoOrders(payload));
-        return StreamSupport.stream(data.spliterator(), false)
-                .map(this::algoOrder)
-                .toList();
+        Map<String, OkxCurrentOrderView> merged = new LinkedHashMap<>();
+        for (String ordType : List.of("oco", "conditional")) {
+            try {
+                Map<String, String> payload = new LinkedHashMap<>();
+                payload.put("instType", "SWAP");
+                payload.put("ordType", ordType);
+                JsonNode data = data(okxOrderGateway.currentAlgoOrders(payload));
+                for (JsonNode item : data) {
+                    OkxCurrentOrderView view = algoOrder(item);
+                    String key = view.algoId() != null && !view.algoId().isBlank()
+                            ? view.algoId()
+                            : view.instId() + ":" + view.ordType() + ":" + merged.size();
+                    merged.putIfAbsent(key, view);
+                }
+            } catch (RuntimeException ex) {
+                if ("conditional".equals(ordType) && merged.isEmpty()) {
+                    throw ex;
+                }
+            }
+        }
+        return List.copyOf(merged.values());
+    }
+
+    /** Strict readback for a fixed agent. Display-list fallbacks cannot prove absence. */
+    public boolean hasPendingFixedOrder(String symbol, String side, Long agentId, boolean includeUnattributed, java.util.Set<String> ownedIds) {
+        for (String type : List.of("normal", "conditional", "oco")) {
+            boolean normal = "normal".equals(type);
+            Map<String,String> query = new LinkedHashMap<>();
+            query.put("instType", "SWAP");
+            if (symbol != null) query.put("instId", symbol);
+            if (!normal) query.put("ordType", type);
+            query.put("limit", "100");
+            var cursors = new LinkedHashSet<String>();
+            while (true) {
+                JsonNode reply = normal ? okxOrderGateway.currentOrders(query) : okxOrderGateway.currentAlgoOrders(query);
+                if (reply == null || !"0".equals(reply.path("code").asText()) || !reply.path("data").isArray())
+                    throw new IllegalStateException("无法确认交易所当前委托");
+                JsonNode page = reply.path("data");
+                for (JsonNode row : page) {
+                    if (row.path("instId").asText().isBlank() || symbol != null && !symbol.equals(row.path("instId").asText()))
+                        throw new IllegalStateException("交易所委托合约无法核对");
+                    String client = row.path(normal ? "clOrdId" : "algoClOrdId").asText("");
+                    if (ownedIds.contains(client) || ownedIds.contains(row.path(normal ? "ordId" : "algoId").asText(""))
+                            || client.startsWith("SS" + agentId + "T") || client.startsWith("ASS" + agentId + "T")) return true;
+                    String positionSide = row.path("posSide").asText("");
+                    if (includeUnattributed && !"cross".equalsIgnoreCase(row.path("tdMode").asText())
+                            && (side == null || !List.of("long", "short").contains(positionSide) || side.equalsIgnoreCase(positionSide)))
+                        return true;
+                }
+                if (page.size() < 100) break;
+                String cursor = page.get(page.size() - 1).path(normal ? "ordId" : "algoId").asText("");
+                if (cursor.isBlank() || !cursors.add(cursor)) throw new IllegalStateException("交易所当前委托分页未完成");
+                query.put("after", cursor);
+            }
+        }
+        return false;
     }
 
     private OkxCurrentOrderView normalOrder(JsonNode item) {
@@ -65,6 +114,8 @@ public class OkxCurrentOrderService {
     }
 
     private OkxCurrentOrderView algoOrder(JsonNode item) {
+        BigDecimal tp = decimal(item, "tpTriggerPx");
+        BigDecimal sl = decimal(item, "slTriggerPx");
         return new OkxCurrentOrderView(
                 item.path("instId").asText(""),
                 null,
@@ -81,6 +132,8 @@ public class OkxCurrentOrderService {
                 BigDecimal.ZERO,
                 BigDecimal.ZERO,
                 triggerPrice(item),
+                tp.signum() > 0 ? tp : null,
+                sl.signum() > 0 ? sl : null,
                 item.path("state").asText(""),
                 time(item.path("cTime").asText("")),
                 time(item.path("uTime").asText(""))

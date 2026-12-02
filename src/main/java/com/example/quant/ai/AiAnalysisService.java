@@ -68,19 +68,28 @@ public class AiAnalysisService {
         URI endpoint = URI.create(chatCompletionsUrl(config.baseUrl()));
         long startedAt = System.nanoTime();
         try {
-            Map<String, Object> payload = Map.of(
-                    "model", config.modelName().trim(),
-                    "temperature", 0.1,
-                    "response_format", Map.of("type", "json_object"),
-                    "messages", List.of(
-                            Map.of("role", "system", "content", systemPrompt),
-                            Map.of("role", "user", "content", userPrompt)
-                    )
-            );
+            String model = config.modelName().trim();
+            boolean useNewOpenAiParams = isOpenAiNewParamModel(config.baseUrl(), model);
+            Map<String, Object> payload = new java.util.LinkedHashMap<>();
+            payload.put("model", model);
+            if (!useNewOpenAiParams) {
+                payload.put("temperature", 0.1);
+            }
+            payload.put("response_format", Map.of("type", "json_object"));
+            payload.put("messages", List.of(
+                    Map.of("role", "system", "content", systemPrompt),
+                    Map.of("role", "user", "content", userPrompt)
+            ));
             String body = objectMapper.writeValueAsString(payload);
             log.info("AI request started requestId={} endpoint={} model={} payloadChars={}",
-                    requestId, endpoint, config.modelName().trim(), body.length());
+                    requestId, endpoint, model, body.length());
             HttpResponse<String> response = sendWithRetry(body, endpoint, config.apiKey().trim());
+            if (response.statusCode() == 400 && response.body() != null
+                    && response.body().contains("temperature") && payload.containsKey("temperature")) {
+                payload.remove("temperature");
+                body = objectMapper.writeValueAsString(payload);
+                response = sendWithRetry(body, endpoint, config.apiKey().trim());
+            }
             log.info("AI response received requestId={} httpStatus={} responseChars={} elapsedMs={}",
                     requestId, response.statusCode(), response.body() == null ? 0 : response.body().length(),
                     elapsedMs(startedAt));
@@ -112,17 +121,29 @@ public class AiAnalysisService {
         String model = config.modelName().trim();
         try {
             URI endpoint = URI.create(chatCompletionsUrl(config.baseUrl()));
-            Map<String, Object> payload = Map.of(
-                    "model", model,
-                    "temperature", 0,
-                    "max_tokens", 32,
-                    "messages", List.of(
-                            Map.of("role", "system", "content", "Return only valid JSON: {\"ok\":true}"),
-                            Map.of("role", "user", "content", "ping")
-                    )
-            );
+            boolean useNewOpenAiParams = isOpenAiNewParamModel(config.baseUrl(), model);
+            Map<String, Object> payload = new java.util.LinkedHashMap<>();
+            payload.put("model", model);
+            if (useNewOpenAiParams) {
+                payload.put("max_completion_tokens", 128);
+            } else {
+                payload.put("temperature", 0);
+                payload.put("max_tokens", 32);
+            }
+            payload.put("messages", List.of(
+                    Map.of("role", "system", "content", "Return only valid JSON: {\"ok\":true}"),
+                    Map.of("role", "user", "content", "ping")
+            ));
             String body = objectMapper.writeValueAsString(payload);
             HttpResponse<String> response = sendWithRetry(body, endpoint, config.apiKey().trim());
+            if (response.statusCode() == 400 && response.body() != null
+                    && (response.body().contains("max_completion_tokens") || response.body().contains("temperature"))) {
+                payload.remove("max_tokens");
+                payload.remove("temperature");
+                payload.put("max_completion_tokens", 128);
+                body = objectMapper.writeValueAsString(payload);
+                response = sendWithRetry(body, endpoint, config.apiKey().trim());
+            }
             long elapsed = elapsedMs(startedAt);
             if (response.statusCode() < 200 || response.statusCode() >= 300) {
                 return new LlmConnectionTestResult(
@@ -320,6 +341,14 @@ public class AiAnalysisService {
             return normalized + "/systemone";
         }
         return normalized + "/v1/systemone";
+    }
+
+    private static boolean isOpenAiNewParamModel(String baseUrl, String model) {
+        String m = model == null ? "" : model.trim().toLowerCase();
+        String u = baseUrl == null ? "" : baseUrl.trim().toLowerCase();
+        return m.startsWith("gpt-5") || m.startsWith("gpt-6")
+                || m.startsWith("o1") || m.startsWith("o3") || m.startsWith("o4")
+                || (u.contains("openai.com") && !m.startsWith("gpt-3.5"));
     }
 
     private static boolean hasText(String value) {

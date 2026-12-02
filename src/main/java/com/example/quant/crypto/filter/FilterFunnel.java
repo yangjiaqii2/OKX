@@ -31,8 +31,20 @@ public class FilterFunnel {
         accepted++;
     }
 
+    public void recordAccepted(int count) {
+        if (count > 0) {
+            accepted += count;
+        }
+    }
+
     public void recordRejected() {
         rejected++;
+    }
+
+    public void recordRejected(int count) {
+        if (count > 0) {
+            rejected += count;
+        }
     }
 
     public Map<String, Integer> stages() {

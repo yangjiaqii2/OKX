@@ -42,6 +42,30 @@ class NetProfitExitPolicyTest {
     }
 
     @Test
+    void accountFeeUsesInstrumentFamilyAndMatchingGroupWithOnlyBoundAccountCredentials() throws Exception {
+        var rest = org.mockito.Mockito.mock(com.example.quant.crypto.OkxRestClient.class);
+        var json = new ObjectMapper();
+        String symbol = "BTC-USDT-SWAP";
+        org.mockito.Mockito.when(rest.publicGet("/api/v5/public/instruments?instType=SWAP&instId=" + symbol))
+                .thenReturn(json.readTree("""
+                    {"data":[{"instId":"BTC-USDT-SWAP","instFamily":"BTC-USDT","groupId":"8"}]}
+                    """));
+        org.mockito.Mockito.when(rest.privateGetForBoundAccount("/api/v5/account/trade-fee?instType=SWAP&instFamily=BTC-USDT"))
+                .thenReturn(json.readTree("""
+                    {"code":"0","data":[{"ts":"%d","instType":"SWAP","feeGroup":[{"groupId":"1","maker":"-0.0002","taker":"-0.0005"},
+                    {"groupId":"8","maker":"0.0001","taker":"-0.00035"}]}]}
+                    """.formatted(System.currentTimeMillis()))).thenReturn(json.readTree("""
+                    {"code":"0","data":[{"ts":"1","instType":"SWAP","takerU":"-0.0005","makerU":"-0.0002"}]}
+                    """));
+        var rates = new NetProfitExitPolicy(rest).feeRatesForBoundAccount(symbol);
+        assertThat(rates.taker()).isEqualByComparingTo("0.00035");
+        assertThat(rates.maker()).isEqualByComparingTo("0");
+        assertThatThrownBy(() -> new NetProfitExitPolicy(rest).feeRatesForBoundAccount(symbol))
+                .hasMessage("SWAP_ACCOUNT_FEE_UNCONFIRMED");
+        org.mockito.Mockito.verify(rest, org.mockito.Mockito.never()).privateGet(org.mockito.ArgumentMatchers.anyString());
+    }
+
+    @Test
     void bothDirectionsCoverEntryCostAndExitFeeOnExecutedNotional() {
         BigDecimal price = BigDecimal.valueOf(100);
         BigDecimal cost = new BigDecimal("0.06");

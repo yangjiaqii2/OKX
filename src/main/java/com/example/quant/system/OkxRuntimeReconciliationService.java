@@ -2,10 +2,16 @@ package com.example.quant.system;
 
 import com.example.quant.account.PositionReconciliationService;
 import com.example.quant.account.PositionSnapshotService;
+import com.example.quant.agent.platform.TradingAgentEntity;
+import com.example.quant.agent.platform.TradingAgentMode;
+import com.example.quant.agent.platform.TradingAgentRepository;
 import com.example.quant.auth.AuthUserContext;
 import com.example.quant.okxtrade.OkxCurrentOrderService;
 import com.example.quant.okxtrade.OkxCurrentOrderSyncService;
 import com.example.quant.ledger.AccountBillLedgerService;
+import java.util.HashSet;
+import java.util.Locale;
+import java.util.Set;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
@@ -16,6 +22,7 @@ public class OkxRuntimeReconciliationService {
     private final OkxCurrentOrderService currentOrders;
     private final PositionSnapshotService positionSnapshots;
     private AccountBillLedgerService bills;
+    private TradingAgentRepository tradingAgentRepository;
 
     public OkxRuntimeReconciliationService(OkxCurrentOrderSyncService orders,
                                            PositionReconciliationService positions) {
@@ -36,6 +43,11 @@ public class OkxRuntimeReconciliationService {
     @Autowired(required = false)
     void configureBillLedger(AccountBillLedgerService bills) {
         this.bills = bills;
+    }
+
+    @Autowired(required = false)
+    void configureTradingAgentRepository(TradingAgentRepository tradingAgentRepository) {
+        this.tradingAgentRepository = tradingAgentRepository;
     }
 
     public Result reconcile(String owner) {
@@ -64,15 +76,23 @@ public class OkxRuntimeReconciliationService {
     }
 
     private SafetyReport collectStartupSafety() {
+        Set<String> managedSingleSymbols = activeSingleSymbolAgentSymbols();
         boolean positionFlat = positionSnapshots.positions().stream()
-                .allMatch(position -> position == null || decimal(position.size()).signum() == 0);
+                .allMatch(position -> position == null
+                        || decimal(position.size()).signum() == 0
+                        || isManagedSingleSymbol(position.instId(), managedSingleSymbols));
         var normal = currentOrders.currentOrders();
         var algos = currentOrders.currentAlgoOrders();
-        boolean normalFlat = normal == null || normal.isEmpty();
+        boolean normalFlat = normal == null || normal.stream()
+                .allMatch(item -> item == null || isManagedSingleSymbol(item.instId(), managedSingleSymbols));
+        var unmanagedAlgos = algos == null ? java.util.List.<com.example.quant.okxtrade.OkxCurrentOrderView>of()
+                : algos.stream()
+                .filter(item -> item != null && !isManagedSingleSymbol(item.instId(), managedSingleSymbols))
+                .toList();
         boolean ownedAlgoFlat = true;
-        String reason = "EXCHANGE_FLAT";
-        if (algos != null && !algos.isEmpty()) {
-            boolean hasForeign = algos.stream().anyMatch(item -> !systemOwned(item.algoClOrdId()));
+        String reason = managedSingleSymbols.isEmpty() ? "EXCHANGE_FLAT" : "EXCHANGE_SINGLE_SYMBOL_MANAGED";
+        if (!unmanagedAlgos.isEmpty()) {
+            boolean hasForeign = unmanagedAlgos.stream().anyMatch(item -> !systemOwned(item.algoClOrdId()));
             ownedAlgoFlat = false;
             reason = hasForeign ? "EXCHANGE_ALGO_OWNERSHIP_UNKNOWN"
                     : "EXCHANGE_SYSTEM_OWNED_ALGO_ACTIVE";
@@ -85,14 +105,44 @@ public class OkxRuntimeReconciliationService {
                 positionFlat && normalFlat && ownedAlgoFlat, reason);
     }
 
+    private Set<String> activeSingleSymbolAgentSymbols() {
+        Set<String> symbols = new HashSet<>();
+        if (tradingAgentRepository == null) {
+            return symbols;
+        }
+        String owner = AuthUserContext.currentUsername().orElse(null);
+        for (TradingAgentEntity agent : tradingAgentRepository.findByModeAndActiveSymbolIsNotNull(TradingAgentMode.SINGLE_SYMBOL)) {
+            if (agent == null || agent.getActiveSymbol() == null || agent.getActiveSymbol().isBlank()) {
+                continue;
+            }
+            if (owner != null && !owner.isBlank() && agent.getUserName() != null
+                    && !owner.equalsIgnoreCase(agent.getUserName())) {
+                continue;
+            }
+            symbols.add(agent.getActiveSymbol().trim().toUpperCase(Locale.ROOT));
+        }
+        return symbols;
+    }
+
+    private static boolean isManagedSingleSymbol(String instId, Set<String> managedSingleSymbols) {
+        if (instId == null || instId.isBlank() || managedSingleSymbols == null || managedSingleSymbols.isEmpty()) {
+            return false;
+        }
+        return managedSingleSymbols.contains(instId.trim().toUpperCase(Locale.ROOT));
+    }
+
     private static boolean systemOwned(String clientOrderId) {
         if (clientOrderId == null || clientOrderId.isBlank()) {
             return false;
         }
         String normalized = clientOrderId.trim().toLowerCase();
         // AUTO is the production entry namespace; lc/qa cover lifecycle and
-        // test-generated protection ids. Anything else remains foreign/unknown.
-        return normalized.startsWith("auto") || normalized.startsWith("lc") || normalized.startsWith("qa");
+        // test-generated protection ids; ss/ass cover SingleSymbolRealtimeTradingEngine orders/algos.
+        return normalized.startsWith("auto")
+                || normalized.startsWith("lc")
+                || normalized.startsWith("qa")
+                || normalized.startsWith("ass")
+                || normalized.startsWith("ss");
     }
 
     private static java.math.BigDecimal decimal(String value) {

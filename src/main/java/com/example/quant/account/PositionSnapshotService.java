@@ -34,41 +34,56 @@ public class PositionSnapshotService {
 
     public List<PositionSummary> positions() {
         try {
-            JsonNode data = okxRestClient.privateGet("/api/v5/account/positions?instType=SWAP").path("data");
-            List<PositionSummary> positions = new ArrayList<>();
-            for (JsonNode item : data) {
-                BigDecimal initialMargin = nullableDecimal(item, "imr");
-                BigDecimal margin = effectiveMargin(nullableDecimal(item, "margin"), initialMargin);
-                String instId = item.path("instId").asText();
-                String posSide = item.path("posSide").asText();
-                OwnershipState state = ownership(instId, posSide);
-                positions.add(new PositionSummary(
-                        instId,
-                        posSide,
-                        item.path("pos").asText(),
-                        decimal(item, "avgPx"),
-                        decimal(item, "upl"),
-                        margin,
-                        initialMargin,
-                        item.path("mgnMode").asText(""),
-                        decimal(item, "lever"),
-                        decimal(item, "liqPx"),
-                        decimal(item, "notionalUsd"),
-                        decimal(item, "mgnRatio"),
-                        trading != null && trading.mode() == TradingMode.DEMO ? "OKX_DEMO" : "OKX_REAL",
-                        state.ownership(),
-                        state.reason(),
-                        decimal(item, "markPx"),
-                        decimal(item, "last")
-                ));
-            }
-            return positions;
+            return readPositions(false);
         } catch (IllegalStateException ex) {
-            if (okxRestClient.hasCredentials()) {
-                throw ex;
-            }
+            if (okxRestClient.hasCredentials()) throw ex;
             return List.of();
         }
+    }
+
+    /** A missing or malformed response can never establish a flat exchange account. */
+    public List<PositionSummary> verifiedPositions() {
+        return readPositions(true);
+    }
+
+    private List<PositionSummary> readPositions(boolean strict) {
+        JsonNode response = okxRestClient.privateGet("/api/v5/account/positions?instType=SWAP");
+        if (response == null || strict && (!"0".equals(response.path("code").asText())
+                || !response.path("data").isArray())) throw new IllegalStateException("无法确认交易所持仓");
+        JsonNode data = response.path("data");
+        List<PositionSummary> positions = new ArrayList<>();
+        for (JsonNode item : data) {
+            BigDecimal initialMargin = nullableDecimal(item, "imr");
+            BigDecimal margin = effectiveMargin(nullableDecimal(item, "margin"), initialMargin);
+            String instId = item.path("instId").asText();
+            String posSide = item.path("posSide").asText();
+            if (strict && (instId.isBlank() || item.path("mgnMode").asText().isBlank()
+                    || !(posSide.equals("long") || posSide.equals("short") || posSide.equals("net")))) {
+                throw new IllegalStateException("交易所持仓缺少合约、方向或保证金模式");
+            }
+            if (strict) PositionSideMatcher.signedSize(instId, item.path("pos").asText());
+            OwnershipState state = ownership(instId, posSide);
+            positions.add(new PositionSummary(
+                    instId,
+                    posSide,
+                    item.path("pos").asText(),
+                    decimal(item, "avgPx"),
+                    decimal(item, "upl"),
+                    margin,
+                    initialMargin,
+                    item.path("mgnMode").asText(""),
+                    decimal(item, "lever"),
+                    decimal(item, "liqPx"),
+                    decimal(item, "notionalUsd"),
+                    decimal(item, "mgnRatio"),
+                    trading != null && trading.mode() == TradingMode.DEMO ? "OKX_DEMO" : "OKX_REAL",
+                    state.ownership(),
+                    state.reason(),
+                    decimal(item, "markPx"),
+                    decimal(item, "last")
+            ));
+        }
+        return positions;
     }
 
     private OwnershipState ownership(String instId, String posSide) {

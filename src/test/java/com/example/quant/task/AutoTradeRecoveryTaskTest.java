@@ -39,6 +39,21 @@ import org.junit.jupiter.api.Test;
 class AutoTradeRecoveryTaskTest {
 
     @Test
+    void pendingManualCloseSchedulesItsOwnerEvenWithNoRunningAgentOrPosition() {
+        var recovery = org.mockito.Mockito.mock(ClosePositionRecoveryService.class);
+        org.mockito.Mockito.when(recovery.ownersWithUnresolvedCloses()).thenReturn(List.of("manual-owner"));
+        var settings = new AgentProperties();
+        var task = new AutoTradeRecoveryTask(new PendingOrderService(120),
+                new ContextCapturingBudgetService(settings), settings, null, null, recovery, null, null);
+        org.mockito.Mockito.when(recovery.runOnce(org.mockito.ArgumentMatchers.any())).thenAnswer(call -> {
+            assertThat(AuthUserContext.currentUsername()).contains("manual-owner");
+            return new ClosePositionRecoveryService.CloseRecoveryResult(0);
+        });
+        task.recoverActiveAgentOwners();
+        org.mockito.Mockito.verify(recovery).runOnce(org.mockito.ArgumentMatchers.any());
+    }
+
+    @Test
     void scheduledRecoveryRunsAsAutoTradeOwnerForBudgetAndOkxContext() {
         AgentProperties properties = new AgentProperties();
         ContextCapturingBudgetService budgetService = new ContextCapturingBudgetService(properties);

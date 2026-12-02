@@ -113,6 +113,39 @@ class PositionReconciliationServiceTest {
         assertThat(result.unmanagedPositions()).isEqualTo(1);
     }
 
+    @Test
+    void targetedEntryRepairRequiresTheAuthenticatedOwnerAndExactActiveExchangeOrder() {
+        var states = mock(ExchangePositionRepository.class);
+        var agents = mock(com.example.quant.agent.platform.TradingAgentRepository.class);
+        var snapshots = mock(PositionSnapshotService.class);
+        var service = new PositionReconciliationService(snapshots,mock(TradeFillRepository.class),states);
+        service.configureTradingAgents(agents);
+        var agent = new com.example.quant.agent.platform.TradingAgentEntity();
+        agent.setId(7L); agent.setActiveOrderId("owned"); agent.setUserName("alice"); agent.setActivePositionSide("short");
+        agent.setRunMode(com.example.quant.agent.platform.TradingAgentRunMode.AUTO);
+        agent.setMode(com.example.quant.agent.platform.TradingAgentMode.SINGLE_SYMBOL);
+        String symbol = "BTC-USDT-SWAP";
+        when(agents.findByUserNameAndActiveSymbol("alice",symbol)).thenReturn(Optional.of(agent));
+        var snapshot = new PositionSummary(symbol,"net","-15",new BigDecimal("100"),null,null,null,"isolated",
+                null,null,null,null,"OKX_DEMO","CLOSED","",null,null);
+        Runnable repair = () -> service.confirmSingleSymbolEntry("alice",7L,"owned","short",snapshot);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> AuthUserContext.runAs("bob",repair))
+                .hasMessageContaining("ownership unconfirmed");
+        agent.setActiveOrderId("different");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> AuthUserContext.runAs("alice",repair))
+                .hasMessageContaining("binding changed");
+        org.mockito.Mockito.verifyNoInteractions(states);
+        agent.setActiveOrderId("owned");
+        when(snapshots.verifiedPositions()).thenReturn(List.of(new PositionSummary(symbol,"net","-15",new BigDecimal("100"),
+                null,null,null,"isolated",null,null,null,null,"OKX_DEMO","MANAGED","",null,null)));
+        AuthUserContext.runAs("alice",repair);
+        var value = ArgumentCaptor.forClass(ExchangePositionEntity.class);
+        org.mockito.Mockito.verify(states).saveAndFlush(value.capture());
+        assertThat(value.getValue().getUserName()).isEqualTo("alice");
+        assertThat(value.getValue().getSize()).isEqualByComparingTo("-15");
+        assertThat(value.getValue().getOwnership()).isEqualTo("MANAGED");
+    }
+
     private static PositionSummary position(String size) {
         return new PositionSummary("BTC-USDT-SWAP", "long", size, new BigDecimal("100"),
                 BigDecimal.ZERO, "OKX_REAL");

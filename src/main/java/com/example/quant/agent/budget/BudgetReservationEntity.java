@@ -23,6 +23,9 @@ public class BudgetReservationEntity {
     @Column(name = "user_name", nullable = false, length = 128)
     private String userName;
 
+    @Column(name = "agent_id")
+    private Long agentId;
+
     @Column(name = "symbol", nullable = false, length = 64)
     private String symbol;
 
@@ -71,6 +74,14 @@ public class BudgetReservationEntity {
 
     public void setUserName(String userName) {
         this.userName = userName;
+    }
+
+    public Long getAgentId() {
+        return agentId;
+    }
+
+    public void setAgentId(Long agentId) {
+        this.agentId = agentId;
     }
 
     public String getSymbol() {
