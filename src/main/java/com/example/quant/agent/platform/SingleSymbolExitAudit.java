@@ -54,7 +54,9 @@ public class SingleSymbolExitAudit {
     }
 
     static BigDecimal realizedNetUsdt(SingleSymbolTradeRecordEntity trade, SingleSymbolProtectionLeg leg) {
-        if (leg.averageFillPrice == null || leg.signedFeeUsdt == null || trade.getActualEntryFeeUsdt() == null) return null;
+        if (leg.averageFillPrice == null || leg.signedFeeUsdt == null || trade.getActualEntryFeeUsdt() == null
+                || trade.getInitialNotionalUsdt() == null || trade.getEntryPrice() == null
+                || trade.getEntryPrice().signum() <= 0) return null;
         BigDecimal fraction = leg.confirmedFill.divide(trade.getContractSize(), MC);
         return gross(trade,leg.averageFillPrice,fraction).add(leg.signedFeeUsdt)
                 .subtract(trade.getActualEntryFeeUsdt().multiply(fraction));

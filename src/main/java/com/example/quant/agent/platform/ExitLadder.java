@@ -34,7 +34,8 @@ final class ExitLadder {
     }
 
     private static BigDecimal target(BigDecimal entry, BigDecimal signedRisk, BigDecimal multiple, BigDecimal tick) {
-        BigDecimal target = entry.add(signedRisk.multiply(multiple));
+        // Discard division noise from ROE-to-R conversion before rounding to the exchange grid.
+        BigDecimal target = entry.add(signedRisk.multiply(multiple), PRECISION);
         BigDecimal rounded = target.divide(tick, 0, signedRisk.signum() > 0 ? RoundingMode.CEILING : RoundingMode.FLOOR).multiply(tick);
         if (rounded.signum() <= 0) throw new IllegalArgumentException("Target outside positive price range");
         return rounded;

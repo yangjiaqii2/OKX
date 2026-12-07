@@ -11,7 +11,6 @@ public record AgentTemplateView(
         int defaultMaxLeverage,
         int defaultMinTotalScore,
         int defaultMinFinalRankScore,
-        BigDecimal defaultMaxSingleLossPct,
         BigDecimal defaultMaxDailyLossPct,
         String defaultDirection,
         String defaultSystemPrompt
@@ -26,7 +25,6 @@ public record AgentTemplateView(
                 template.defaultMaxLeverage(),
                 template.defaultMinTotalScore(),
                 template.defaultMinFinalRankScore(),
-                template.defaultMaxSingleLossPct(),
                 template.defaultMaxDailyLossPct(),
                 template.defaultDirection().name(),
                 template.defaultSystemPrompt()

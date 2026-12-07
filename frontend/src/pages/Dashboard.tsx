@@ -247,12 +247,15 @@ export function Dashboard() {
         <TradingStatusStrip risk={risk} account={state.account ?? {}} pendingCount={pendingCount ?? null} />
       </div>
 
-      <div className="mt-7 grid grid-cols-2 gap-x-6 gap-y-4 sm:grid-cols-3 xl:grid-cols-[1.35fr_1fr_1fr_1.2fr_0.62fr]">
-        <div><Label>{t('账户总权益')}</Label><Figure lead>{balanceAvailable ? formatAsset(state.account?.equity) : t('不可用')}</Figure></div>
+      <div className="mt-5 grid grid-cols-2 gap-x-4 gap-y-4 rounded-[20px] border border-line bg-raised p-4 sm:mt-7 sm:grid-cols-3 sm:gap-x-6 sm:rounded-none sm:border-0 sm:bg-transparent sm:p-0 xl:grid-cols-[1.35fr_1fr_1fr_1.2fr_0.62fr]">
+        <div className="col-span-2 border-b border-line pb-3 sm:col-span-1 sm:border-b-0 sm:pb-0">
+          <Label>{t('账户总权益')}</Label>
+          <Figure lead>{balanceAvailable ? formatAsset(state.account?.equity) : t('不可用')}</Figure>
+        </div>
         <div><Label>{t('可用余额')}</Label><Figure>{balanceAvailable && availableBalance != null ? formatAsset(availableBalance) : t('不可用')}</Figure></div>
         <div><Label>{t('今日盈亏')}</Label><Figure tone={toneOf(settled?.todayNetUsdt)}>{settled ? formatSettled(settled.todayNetUsdt) : t('不可用')}</Figure></div>
         <button type="button" className="group w-fit text-left" disabled={!settled} aria-haspopup="dialog" onClick={() => setCalendarOpen(true)}>
-          <span className="flex items-center gap-1 text-xs font-medium text-muted group-hover:text-accent-ink">{t('总盈亏')} <CalendarDays size={13} aria-hidden /></span>
+          <span className="flex items-center gap-1 text-[12px] font-medium leading-4 text-muted group-hover:text-accent-ink">{t('总盈亏')} <CalendarDays size={13} aria-hidden /></span>
           <Figure tone={toneOf(settled?.totalNetUsdt)}>{settled ? formatSettled(settled.totalNetUsdt) : t('不可用')}</Figure>
         </button>
         <div><Label>{t('当前持仓')}</Label><Figure>{positionCount ?? t('不可用')}</Figure></div>
@@ -305,10 +308,12 @@ export function Dashboard() {
         {pendingCount == null ? <p className="text-[13px] text-muted">{t('待确认订单不可用。')}</p> : pendingCount === 0 ? <p className="text-[13px] text-muted">{t('当前没有待确认订单。')}</p> : (
           <div className="max-w-[640px]">
             {state.orders?.slice(0, 5).map((order) => (
-              <Link key={String(order.id)} to="/pendingOrders" className="grid grid-cols-[minmax(0,180px)_88px_1fr] gap-3 border-t border-line py-2.5 text-[13px] hover:bg-sunken">
-                <b className="font-semibold tracking-[-0.015em]">{String(order.instId ?? '-')}</b>
-                <span className="text-muted">{formatStatus(order.status)}</span>
-                <span className="text-muted tabular-nums">{String(order.leverage ?? '-')}{t('x · 止损')} {formatPrice(order.stopLossPrice)}</span>
+              <Link key={String(order.id)} to="/pendingOrders" className="flex flex-col gap-1 border-t border-line py-2.5 text-[13px] hover:bg-sunken sm:grid sm:grid-cols-[minmax(0,180px)_88px_1fr] sm:gap-3">
+                <div className="flex items-center justify-between gap-2 sm:contents">
+                  <b className="font-semibold tracking-[-0.015em]">{String(order.instId ?? '-')}</b>
+                  <span className="text-[12px] text-muted sm:text-[13px]">{formatStatus(order.status)}</span>
+                </div>
+                <span className="text-[12px] text-muted tabular-nums sm:text-[13px]">{String(order.leverage ?? '-')}{t('x · 止损')} {formatPrice(order.stopLossPrice)}</span>
               </Link>
             ))}
           </div>
@@ -322,10 +327,12 @@ export function Dashboard() {
         ) : (
           <div className="max-w-[760px]">
             {topContracts.map((contract) => (
-              <div key={String(contract.instId)} className="grid grid-cols-[minmax(140px,220px)_120px_1fr] items-baseline gap-3 border-t border-line py-2.5 text-[13px]">
-                <b className="font-semibold">{String(contract.instId ?? '-')}</b>
-                <span className="tabular-nums">{formatPrice(contract.lastPrice)}</span>
-                <span style={{ color: pnlColor(contract.changePercent24h) }}>{formatPercent(contract.changePercent24h)} {t('· 评分')} {formatNumber(contract.score, 0)} · {formatLeverage(contract.suggestedLeverage)}</span>
+              <div key={String(contract.instId)} className="flex flex-col gap-1 border-t border-line py-2.5 text-[13px] sm:grid sm:grid-cols-[minmax(140px,220px)_120px_1fr] sm:items-baseline sm:gap-3">
+                <div className="flex items-baseline justify-between gap-2 sm:contents">
+                  <b className="font-semibold">{String(contract.instId ?? '-')}</b>
+                  <span className="tabular-nums font-medium">{formatPrice(contract.lastPrice)}</span>
+                </div>
+                <span className="text-[12px] tabular-nums sm:text-[13px]" style={{ color: pnlColor(contract.changePercent24h) }}>{formatPercent(contract.changePercent24h)} {t('· 评分')} {formatNumber(contract.score, 0)} · {formatLeverage(contract.suggestedLeverage)}</span>
               </div>
             ))}
           </div>
@@ -351,7 +358,7 @@ function Label({ children }: { children: string }) {
 
 function Figure({ children, lead = false, tone }: { children: string | number; lead?: boolean; tone?: 'up' | 'down' }) {
   return (
-    <div className={cn('font-sans tabular-nums tracking-[-0.03em]', lead ? 'text-[30px] font-semibold leading-10 tracking-[-0.04em] sm:text-[36px]' : 'text-[20px] font-medium leading-7 sm:text-[22px]', tone === 'up' && 'text-up', tone === 'down' && 'text-down')}>
+    <div className={cn('mt-0.5 truncate font-sans tabular-nums tracking-[-0.03em]', lead ? 'text-[26px] font-semibold leading-8 tracking-[-0.04em] sm:text-[36px] sm:leading-10' : 'text-[17px] font-semibold leading-6 sm:text-[22px] sm:font-medium sm:leading-7', tone === 'up' && 'text-up', tone === 'down' && 'text-down')}>
       {children}
     </div>
   );

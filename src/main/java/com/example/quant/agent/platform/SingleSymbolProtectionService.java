@@ -21,6 +21,7 @@ public class SingleSymbolProtectionService {
     private final OkxInstrumentRulesProvider instruments;
     private final OkxOrderGateway gateway;
     private final TradingProperties trading;
+    @org.springframework.beans.factory.annotation.Autowired private SingleSymbolYellowLight yellowLight;
     private final SingleSymbolLadderExecution ladder;
     private com.example.quant.account.PositionReconciliationService reconciliation;
 
@@ -119,8 +120,9 @@ public class SingleSymbolProtectionService {
         if (!"MANAGED".equalsIgnoreCase(pos.ownership()))
             throw new IllegalStateException("Position ownership unconfirmed");
         boolean isLong = "long".equalsIgnoreCase(trade.getDirection());
+        BigDecimal yellowStop = yellowLight == null ? null : yellowLight.stop(trade.getId());
         if (trade.getExitPolicyJson() != null) {
-            ladder.reconcile(trade, pos, entry, rules, pending(symbol));
+            ladder.reconcile(trade, pos, entry, rules, pending(symbol), yellowStop);
             return;
         }
         if (trade.getInitialRisk() == null) {
@@ -195,7 +197,7 @@ public class SingleSymbolProtectionService {
             }
         }
         if (currentStop.signum() > 0) desired = isLong ? desired.max(currentStop) : desired.min(currentStop);
-        desired = rules.normalizePrice(desired);
+        desired = rules.normalizePrice(SingleSymbolLadderExecution.tighter(desired, yellowStop, isLong));
         if (stop == null || currentStop.signum() <= 0 || legacyCombined && separateStop == null) {
             status(trade,"AWAITING_STOP_CONFIRMATION");
             if (!outstanding(all,"S"))

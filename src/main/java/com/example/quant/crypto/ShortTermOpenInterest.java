@@ -7,12 +7,12 @@ import java.util.NavigableMap;
 import java.util.TreeMap;
 
 /** Select the snapshot closest to five minutes ago, allowing for scan cadence. */
-final class ShortTermOpenInterest {
+public final class ShortTermOpenInterest {
     private static final long MINUTE = 60_000L;
     private final Map<String, NavigableMap<Long, BigDecimal>> history = new HashMap<>();
     private long lastCleanup;
 
-    synchronized BigDecimal previous(String instrument, long timestamp, BigDecimal amount, long now) {
+    public synchronized BigDecimal previous(String instrument, long timestamp, BigDecimal amount, long now) {
         if (now - lastCleanup >= MINUTE) {
             history.values().removeIf(samples -> samples.lastKey() < now - 8 * MINUTE);
             lastCleanup = now;

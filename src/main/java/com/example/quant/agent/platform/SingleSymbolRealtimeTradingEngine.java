@@ -23,6 +23,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -30,6 +31,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Supplier;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -44,7 +48,7 @@ import org.springframework.stereotype.Service;
  *   <li>启动后 1 分钟准时开首单（同步预热实时 WS 行情）</li>
  *   <li>不观望、不拒单：必选做多或做空（{@code LONG}/{@code SHORT}）</li>
  *   <li>固定保证金本金模型：每次开仓保证金 {@code min(B, equity)}，盈利不复利、亏损递减、亏完自动暂停</li>
- *   <li>交易所开仓同时受保证金上限和含成本的单笔风险预算约束</li>
+ *   <li>交易所开仓同时受固定保证金、净值与杠杆折算的张数上限约束</li>
  *   <li>止盈/止损平仓结算盈亏后，只要 {@code equity > 0} 立即继续开下一单</li>
  * </ul>
  */
@@ -56,6 +60,17 @@ public class SingleSymbolRealtimeTradingEngine {
     private static final BigDecimal DEFAULT_TP_PCT = new BigDecimal("0.80");
     private static final BigDecimal DEFAULT_SL_PCT = new BigDecimal("0.40");
     static final List<Integer> LEVERAGE_TIERS = List.of(100, 75, 50, 20, 10, 5, 3);
+    private static final long REVERSAL_MIN_HOLD_MINUTES = 20L;
+    private static final long REVERSAL_DEEP_HOLD_MINUTES = 15L;
+    private static final long REVERSAL_REVIEW_COOLDOWN_SECONDS = 900L; // 15 分钟冷却
+    private static final double REVERSAL_LOSS_R_THRESHOLD = -0.50;
+    private static final double REVERSAL_DEEP_LOSS_R_THRESHOLD = -0.70;
+    private static final long POST_TRADE_COOLDOWN_SECONDS = 600L;
+    private static final long LOSS_STREAK_COOLDOWN_SECONDS = 3600L;
+    private static final long MAKER_CANCEL_COOLDOWN_SECONDS = 30L; // Maker 挂单 10s 未成交撤单后冷却 30 秒
+    private static final long TIME_STOP_MAJOR_MINUTES = 90L;
+    private static final long TIME_STOP_ALT_MEME_MINUTES = 60L;
+    private static final double TIME_STOP_LOSS_R_THRESHOLD = -0.10;
 
     private final TradingAgentRepository agentRepository;
     private final AgentRunRepository runRepository;
@@ -70,11 +85,16 @@ public class SingleSymbolRealtimeTradingEngine {
     private final ObjectMapper objectMapper;
     private final SingleSymbolLiveEntry liveEntry;
     private final Map<Long, Object> agentLocks = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, Instant> lastReversalReviewAt = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, String> systemClosedTrades = new ConcurrentHashMap<>();
     private SingleSymbolAiAdvisor aiAdvisor;
     private SingleSymbolTradeRecordRepository tradeRecordRepository;
     private AccountSnapshotService accountSnapshotService;
     @Autowired private ClosePositionRecordRepository closeReceipts;
+    @Autowired(required = false) AutoCloseReflectionService autoReflection;
+    @Autowired(required = false) private DirectionCandles directionCandles;
     @Autowired private SingleSymbolExitAudit exitAudit;
+    @Autowired SingleSymbolYellowLight yellowLight;
     private SingleSymbolProtectionService protection;
     private SingleSymbolAccountLock accountLock;
     private org.springframework.transaction.support.TransactionTemplate ledgerTransaction;
@@ -270,14 +290,23 @@ public class SingleSymbolRealtimeTradingEngine {
                 || !agent.getActivePositionSide().equalsIgnoreCase(trade.getDirection())) return;
         var settlement = resolveClosedPositionSettlement(agent, trade.getSymbol());
         if (settlement == null || settlement.closedAt().isAfter(agent.getArchivedAt())) return;
-        persistLedger(agent, () -> {
-            BigDecimal fee = closeLatestTradeRecord(agent.getId(), settlement.closePrice(), settlement.realizedPnl(),
-                    settlement.totalFeeUsdt(), settlement.closedAt(), settlement.fundingFeeUsdt());
-            agent.setCumulativeFeeUsdt(agent.getCumulativeFeeUsdt().add(fee));
+        var closed = persistLedger(agent, () -> {
+            var result = closeLatestTradeRecord(agent.getId(), settlement);
+            agent.setCumulativeFeeUsdt(agent.getCumulativeFeeUsdt().add(result.incrementalFee()));
             agent.setCumulativeRealizedPnlUsdt(agent.getCumulativeRealizedPnlUsdt().add(settlement.realizedPnl()));
             agent.clearActivePosition();
             agent.setUpdatedAt(Instant.now());
+            return result.trade();
         });
+        reflectAfterCommit(agent, closed, "归档后核实已平仓，按平仓成交结算");
+        clearExitState(trade.getId());
+    }
+
+    private void clearExitState(Long tradeId) {
+        if (tradeId == null) return;
+        if (yellowLight != null) yellowLight.clear(tradeId);
+        lastReversalReviewAt.remove(tradeId);
+        systemClosedTrades.remove(tradeId);
     }
 
     private AgentRunEntity processAgentAsUser(TradingAgentEntity agent, boolean ignoreWarmup) {
@@ -286,17 +315,22 @@ public class SingleSymbolRealtimeTradingEngine {
 
         // 1. 若当前记录有持仓，先检查是否已被止盈/止损平仓；若仍在持仓，执行逐级移动止损
         if (agent.getActivePositionSide() != null && !agent.getActivePositionSide().isBlank()) {
-            SingleSymbolTradeRecordEntity activeTrade = agent.getRunMode() != TradingAgentRunMode.PAPER && tradeRecordRepository != null
+            SingleSymbolTradeRecordEntity activeTrade = tradeRecordRepository != null
                     ? tradeRecordRepository.findFirstByAgentIdAndStatusOrderByOpenedAtDesc(agent.getId(), "OPEN").orElse(null) : null;
             if (activeTrade != null && activeTrade.getExitPolicyJson() != null) {
                 FixedSymbolExchangeScope.requireMatch(activeTrade.getExitPolicyJson(), activeTrade.getExchangeMode(), okxRestClient.tradingMode());
             }
             boolean entryFinal = refreshPartialEntry(agent, symbol);
-            if (isPositionStillOpen(agent, symbol)) {
+            if (isPositionStillOpen(agent, symbol, activeTrade)) {
                 if (agent.getRunMode() != TradingAgentRunMode.PAPER && protection != null) {
                     protection.reconcile(agent, symbol);
                 }
-                return null;
+                if (activeTrade != null
+                        && agent.getPendingEntryJson() == null && agent.getStatus() == TradingAgentStatus.RUNNING) {
+                    evaluateActivePositionExit(agent, activeTrade, symbol, now);
+                }
+                if (agent.getRunMode() != TradingAgentRunMode.PAPER || activeTrade == null
+                        || !systemClosedTrades.containsKey(activeTrade.getId())) return null;
             }
             if (!entryFinal) return null;
             // Once a position is confirmed flat, retire its owned exchange orders even
@@ -311,12 +345,13 @@ public class SingleSymbolRealtimeTradingEngine {
             if (settlement == null) return null;
             if (exchange && exit == null) exit = protection.retire(agent, symbol);
             if (exit == SingleSymbolProtectionService.ExitResult.WAITING) return null;
-            boolean externalClose = exit == SingleSymbolProtectionService.ExitResult.EXTERNAL_OR_UNATTRIBUTED;
+            String systemExitReason = activeTrade != null ? systemClosedTrades.get(activeTrade.getId()) : null;
+            boolean externalClose = systemExitReason == null
+                    && exit == SingleSymbolProtectionService.ExitResult.EXTERNAL_OR_UNATTRIBUTED;
             BigDecimal realizedPnl = settlement.realizedPnl();
             BigDecimal newCumPnl = agent.getCumulativeRealizedPnlUsdt().add(realizedPnl).setScale(4, RoundingMode.HALF_UP);
             agent.setCumulativeRealizedPnlUsdt(newCumPnl);
             String closedSide = agent.getActivePositionSide();
-            BigDecimal closePx = settlement.closePrice();
             agent.clearActivePosition();
             agent.setLastRunAt(now);
             agent.setUpdatedAt(now);
@@ -325,6 +360,9 @@ public class SingleSymbolRealtimeTradingEngine {
             String closeSummary = String.format(
                     "持仓已平仓(%s %s)，本笔已实现盈亏=%s USDT，累计盈亏=%s USDT，当前净值=%s USDT",
                     symbol, closedSide, fmt(realizedPnl), fmt(newCumPnl), fmt(equity));
+            if (systemExitReason != null) {
+                closeSummary += "；" + systemExitReason;
+            }
 
             boolean exhausted = equity.signum() <= 0;
             String closeDecision = exhausted ? "PAUSED_BUDGET_EXHAUSTED" : "CLOSED";
@@ -333,23 +371,39 @@ public class SingleSymbolRealtimeTradingEngine {
                 closeSummary += "；平仓成交包含手动或来源未确认的退出，已暂停新开仓";
             }
             if (exhausted || externalClose) agent.setStatus(TradingAgentStatus.PAUSED);
-            boolean lossCooldown = !exhausted && !externalClose
-                    && realizedPnl.signum() < 0
-                    && agent.getRunMode() != TradingAgentRunMode.PAPER;
+            boolean lossCooldown = !exhausted && !externalClose && realizedPnl.signum() < 0;
+            boolean profitCooldown = !exhausted && !externalClose
+                    && realizedPnl.signum() >= 0
+                    && (agent.getRunMode() != TradingAgentRunMode.PAPER || systemExitReason != null);
             if (lossCooldown) {
-                agent.setNextTradeAt(now.plusSeconds(600));
-                closeSummary += "；本笔亏损，自动冷却 10 分钟后再评估开仓";
+                // The current loss is still OPEN in the ledger until settlement below.
+                if (recentClosedLosses(agent.getId()) >= 2) {
+                    agent.setNextTradeAt(now.plusSeconds(LOSS_STREAK_COOLDOWN_SECONDS));
+                    closeSummary += "；连续亏损 3 笔，自动冷却 60 分钟并减半仓位";
+                } else {
+                    agent.setNextTradeAt(now.plusSeconds(POST_TRADE_COOLDOWN_SECONDS));
+                    closeSummary += "；本笔亏损，自动冷却 " + POST_TRADE_COOLDOWN_SECONDS / 60 + " 分钟后再评估开仓";
+                }
+                if (aiAdvisor != null && closedSide != null) {
+                    aiAdvisor.recordRecentLoss(agent.getId(), "long".equalsIgnoreCase(closedSide) ? "LONG" : "SHORT", now);
+                }
+            } else if (profitCooldown) {
+                agent.setNextTradeAt(now.plusSeconds(POST_TRADE_COOLDOWN_SECONDS));
+                closeSummary += "；止盈冷却 " + POST_TRADE_COOLDOWN_SECONDS / 60 + " 分钟后再评估开仓";
             } else {
                 agent.setNextTradeAt(now);
             }
             agent.setLastDecision(closeDecision);
             agent.setLastSummary(exhausted ? closeSummary + "；本金已亏完，自动暂停" : closeSummary);
-            persistLedger(agent, () -> {
-                BigDecimal addedFee = closeLatestTradeRecord(agent.getId(), closePx, realizedPnl, settlement.totalFeeUsdt(), settlement.closedAt(), settlement.fundingFeeUsdt());
-                agent.setCumulativeFeeUsdt(agent.getCumulativeFeeUsdt().add(addedFee).setScale(4, RoundingMode.HALF_UP));
+            var closed = persistLedger(agent, () -> {
+                var result = closeLatestTradeRecord(agent.getId(), settlement);
+                agent.setCumulativeFeeUsdt(agent.getCumulativeFeeUsdt().add(result.incrementalFee()).setScale(4, RoundingMode.HALF_UP));
+                return result.trade();
             });
+            reflectAfterCommit(agent, closed, agent.getLastSummary());
+            if (activeTrade != null) clearExitState(activeTrade.getId());
             AgentRunEntity closeRun = saveRun(agent, closeDecision, symbol, closedSide, agent.getLastSummary(), List.of());
-            if (exhausted || externalClose || lossCooldown) return closeRun;
+            if (exhausted || externalClose || lossCooldown || profitCooldown) return closeRun;
             log.info("SingleSymbol agentId={} closed position, continuing immediately: {}", agent.getId(), closeSummary);
         }
 
@@ -431,6 +485,9 @@ public class SingleSymbolRealtimeTradingEngine {
                 ? liveEntry.policyFor(agent, symbol) : null;
         BigDecimal rawTp;
         BigDecimal rawSl;
+        boolean preferMaker = false;
+        double confidenceMultiplier = 1.0;
+        boolean rangeMode = false;
         if (pending != null) {
             signal = pending.signal();
             direction = pending.side().toUpperCase(Locale.ROOT);
@@ -443,13 +500,18 @@ public class SingleSymbolRealtimeTradingEngine {
             signal = aiPlan.signal();
             direction = aiPlan.direction();
             if (direction == null) {
-                return skipAnalysis(agent, symbol, null, "SKIP_DIRECTION_CONFLICT", aiPlan.reason(), now);
+                String skip = aiPlan.skipReason();
+                return skipAnalysis(agent, symbol, null, skip == null || skip.isBlank() ? "SKIP_DIRECTION_CONFLICT" : skip,
+                        aiPlan.reason(), now);
             }
             exitProposal = aiPlan.exitPlan();
             aiModel = aiPlan.modelName();
             decisionReason = aiPlan.reason();
             rawTp = aiPlan.tpPrice();
             rawSl = aiPlan.slPrice();
+            preferMaker = aiPlan.preferMaker();
+            confidenceMultiplier = aiPlan.riskMultiplier();
+            rangeMode = aiPlan.rangeMode();
         } else {
             signal = new SingleSymbolAiAdvisor.Signal("RULE", null, null);
             SymbolProfile ruleProfile = SymbolProfile.classify(symbol, entryPrice, view, atr14);
@@ -466,6 +528,16 @@ public class SingleSymbolRealtimeTradingEngine {
                 return skipAnalysis(agent, symbol, direction, "SKIP_EXIT_PLAN", selected.reason() + "；" + decisionReason, now);
             }
             policyForEntry = selected.policy();
+            if (directionCandles != null) {
+                double atr15mPct = DirectionalStructureAnalyzer.atrPct(directionCandles.get(symbol, "15m", now), 14);
+                policyForEntry = ExitPolicyResolver.adaptVolatilityStop(agent, policyForEntry, atr15mPct);
+            }
+            try {
+                policyForEntry = ExitPolicyResolver.adaptRangeReversionTargets(agent, policyForEntry, rangeMode);
+            } catch (IllegalArgumentException invalid) {
+                return skipAnalysis(agent, symbol, direction, "SKIP_EXIT_PLAN",
+                        "震荡止盈方案未通过校验（" + invalid.getMessage() + "）；" + decisionReason, now);
+            }
             // LiveEntry sizes and attaches the stop from the frozen R percentage at the executable quote.
             rawSl = null;
             decisionReason = selected.reason() + "；" + decisionReason;
@@ -486,6 +558,11 @@ public class SingleSymbolRealtimeTradingEngine {
         int profiledRequestedLeverage = Math.min(Math.max(1, agent.getMaxLeverage()), symbolProfile.maxLeverageCap());
         List<Integer> leverageCandidates = buildLeverageCandidates(profiledRequestedLeverage, rules.maxLeverage());
         int leverage = leverageCandidates.get(0);
+        double throttle = pending == null && recentClosedLosses(agent.getId()) >= 2 ? 0.5 : 1.0;
+        double riskMultiplier = confidenceMultiplier * throttle;
+        boolean paper = agent.getRunMode() == TradingAgentRunMode.PAPER;
+        BigDecimal unscaledMargin = orderMargin;
+        if (paper) orderMargin = orderMargin.multiply(BigDecimal.valueOf(riskMultiplier));
         BigDecimal effectiveMargin = orderMargin.multiply(FEE_BUFFER_FACTOR);
         BigDecimal notionalUsdt = effectiveMargin.multiply(BigDecimal.valueOf(leverage));
         BigDecimal baseQty = notionalUsdt.divide(entryPrice, 12, RoundingMode.DOWN);
@@ -499,6 +576,9 @@ public class SingleSymbolRealtimeTradingEngine {
                     : rules.minSize().multiply(rules.contractValue()).multiply(entryPrice);
             BigDecimal minMargin = minNotional.divide(
                     BigDecimal.valueOf(leverage).multiply(FEE_BUFFER_FACTOR), 2, RoundingMode.UP);
+            if (paper && riskMultiplier < 1 && unscaledMargin.compareTo(minMargin) >= 0) {
+                return skipAnalysis(agent, symbol, direction, "SKIP_RISK_MIN_SIZE", "风险倍率调整后不足最小下单张数", now);
+            }
             agent.setStatus(TradingAgentStatus.PAUSED);
             agent.setLastDecision("PAUSED_BELOW_MIN_SIZE");
             agent.setLastSummary(String.format(
@@ -509,7 +589,6 @@ public class SingleSymbolRealtimeTradingEngine {
             return saveRun(agent, "PAUSED_BELOW_MIN_SIZE", symbol, direction, agent.getLastSummary(), List.of());
         }
 
-        boolean paper = agent.getRunMode() == TradingAgentRunMode.PAPER;
         if (paper && (rawTp == null || rawSl == null)) {
             TradingAgentEntity exitConfig = ensureExitDefaults(agent);
             SingleSymbolExitPlanner.AgentExitPlan exitPlan = SingleSymbolExitPlanner.plan(
@@ -541,11 +620,30 @@ public class SingleSymbolRealtimeTradingEngine {
                     System.currentTimeMillis() - startMs));
         } else {
             try {
-                SingleSymbolLiveEntry.Fill fill = pending == null
-                        ? liveEntry.open(agent, symbol, posSide, orderMargin, entryPrice, rawSl, policyForEntry, aiModel, decisionReason, signal, rules, leverageCandidates)
-                        : liveEntry.reconcile(pending);
+                SingleSymbolLiveEntry.Fill fill;
+                if (pending == null) {
+                    try (var sizing = SingleSymbolEntryRisk.forEntry(agent, riskMultiplier)) {
+                        fill = liveEntry.open(agent, symbol, posSide, orderMargin, entryPrice, rawSl, policyForEntry,
+                                aiModel, decisionReason, signal, rules, leverageCandidates, preferMaker);
+                    }
+                } else {
+                    fill = liveEntry.reconcile(pending);
+                }
                 if (fill.quantity().signum() == 0) {
                     if (fill.terminal()) agent.setPendingEntryJson(null);
+                    if (pending == null && preferMaker && fill.terminal()) {
+                        String msg = String.format("震荡/过渡市 Maker 限价挂单(%s %s) 10 秒未成交已撤单，30 秒后重新评估", symbol, direction);
+                        log.info("SingleSymbol agentId={} {}", agent.getId(), msg);
+                        agent.setLastErrorCode(null);
+                        agent.setLastDecision("MAKER_TIMEOUT_CANCELLED");
+                        agent.setLastSummary(msg);
+                        agent.setLastRunAt(now);
+                        agent.setNextTradeAt(now.plusSeconds(MAKER_CANCEL_COOLDOWN_SECONDS));
+                        agent.setUpdatedAt(now);
+                        agentRepository.save(agent);
+                        steps.add(new AgentRunStep(3, "ORDER", "SKIPPED", msg, System.currentTimeMillis() - startMs));
+                        return saveRun(agent, "MAKER_TIMEOUT_CANCELLED", symbol, direction, msg, steps);
+                    }
                     throw new IllegalStateException("开仓订单已终止且无成交");
                 }
                 appliedIntent = fill.intent();
@@ -657,6 +755,138 @@ public class SingleSymbolRealtimeTradingEngine {
                 agent.getId(), symbol, direction, contractSize, fmt(actualUsedMargin), effectiveLeverage,
                 fmtPrice(tpPrice), fmtPrice(slPrice), orderId);
         return saveRun(agent, "OPEN_" + direction, symbol, direction, agent.getLastSummary(), steps);
+    }
+
+    /**
+     * 持仓中主动风控离场检查（仅对未锁利的 stage=0 持仓生效）：
+     * 1) 防线 2（零成本规则）：持仓超时（主流 90m / 山寨与 Meme 60m）且浮盈 < 0.15R → 超时死盘平仓；
+     * 2) 防线 1（硬指标先筛 + AI 终审）：持仓 >= 20m、浮亏 <= -0.50R、5m EMA20 与 15m 双双反转且 AI 判 CLOSE → 趋势反转平仓。
+     */
+    void evaluateActivePositionExit(
+            TradingAgentEntity agent,
+            SingleSymbolTradeRecordEntity activeTrade,
+            String symbol,
+            Instant now
+    ) {
+        if (activeTrade == null || activeTrade.getId() == null || activeTrade.getOpenedAt() == null) return;
+        if (systemClosedTrades.containsKey(activeTrade.getId())) return; // 已提交主动平仓，等待成交对账
+
+        BigDecimal entryPrice = activeTrade.getEntryPrice();
+        if (entryPrice == null || entryPrice.signum() <= 0) return;
+        BigDecimal initialRisk = activeTrade.getInitialRisk();
+        BigDecimal initialStop = activeTrade.getInitialStopPrice() == null ? activeTrade.getSlPrice() : activeTrade.getInitialStopPrice();
+        if ((initialRisk == null || initialRisk.signum() <= 0) && initialStop != null) {
+            initialRisk = entryPrice.subtract(initialStop).abs();
+        }
+        if (initialRisk == null || initialRisk.signum() <= 0) return;
+
+        InMemoryMarketStateStore.SymbolMarketView view = marketStateStore.snapshot(symbol);
+        BigDecimal livePrice = resolveLivePrice(symbol, view);
+        if (livePrice == null || livePrice.signum() <= 0) return;
+
+        long heldMinutes = Duration.between(activeTrade.getOpenedAt(), now).toMinutes();
+        boolean isLong = "long".equalsIgnoreCase(agent.getActivePositionSide());
+        BigDecimal favorable = isLong ? livePrice.subtract(entryPrice) : entryPrice.subtract(livePrice);
+        if (yellowLight != null) {
+            var action = yellowLight.evaluate(agent, activeTrade, symbol, livePrice, view, now, isLong, favorable, initialRisk);
+            if (action != null) {
+                log.info("黄灯预警 tradeId={} symbol={} side={} oppositeLead={} livePrice={} netMove={} stop={} action={}",
+                        activeTrade.getId(), symbol, agent.getActivePositionSide(), action.lead(), livePrice,
+                        action.netMove(), action.stop(), action.closeReason() == null ? "收紧止损" : action.closeReason());
+                if (action.closeReason() != null) {
+                    triggerSystemClose(agent, activeTrade, symbol, action.closeReason() + "，反向领先 " + action.lead(), now);
+                    return;
+                }
+                if (agent.getRunMode() == TradingAgentRunMode.PAPER) {
+                    activeTrade.setInitialRisk(initialRisk);
+                    activeTrade.setSlPrice(action.stop());
+                    tradeRecordRepository.saveAndFlush(activeTrade);
+                } else {
+                    protection.reconcile(agent, symbol);
+                }
+            }
+        }
+        if (activeTrade.getProtectionStage() > 0 || agent.getRunMode() == TradingAgentRunMode.PAPER) return;
+        double pnlR = favorable.divide(initialRisk, 4, RoundingMode.HALF_UP).doubleValue();
+
+        BigDecimal atr14 = view == null ? null : computeAtr14(view.candles1m());
+        SymbolProfile profile = SymbolProfile.classify(symbol, livePrice, view, atr14);
+
+        // 防线 2：超时无起色自动平仓（零 AI 成本；仅在已浮亏 < -0.10R 或 5m/15m 趋势已转反时平仓，避免持平状态白交双边换手费）
+        long timeStopMinutes = (profile == SymbolProfile.MAJOR) ? TIME_STOP_MAJOR_MINUTES : TIME_STOP_ALT_MEME_MINUTES;
+        if (heldMinutes >= timeStopMinutes && pnlR < 0.15) {
+            boolean shouldTimeStop = pnlR < TIME_STOP_LOSS_R_THRESHOLD;
+            if (!shouldTimeStop && view != null && view.candles1m() != null && !view.candles1m().isEmpty()) {
+                List<double[]> bars5m = SingleSymbolAiAdvisor.merge5mBars(List.of(), view.candles1m());
+                shouldTimeStop = SingleSymbolAiAdvisor.hasReversalTrigger(
+                        agent.getActivePositionSide(), livePrice, view.candles1m(), bars5m);
+            }
+            if (shouldTimeStop) {
+                String reason = String.format("超时无起色自动平仓(持仓%d分钟, 浮盈=%.2fR)", heldMinutes, pnlR);
+                triggerSystemClose(agent, activeTrade, symbol, reason, now);
+                return;
+            }
+        }
+
+        // 防线 1：趋势反转 AI 终审平仓（深度浮亏 <= -0.70R 满 15m 即可复审；中度浮亏 <= -0.50R 满 20m 复审，15m 冷却）
+        long minHoldForReview = pnlR <= REVERSAL_DEEP_LOSS_R_THRESHOLD ? REVERSAL_DEEP_HOLD_MINUTES : REVERSAL_MIN_HOLD_MINUTES;
+        if (aiAdvisor != null && heldMinutes >= minHoldForReview && pnlR <= REVERSAL_LOSS_R_THRESHOLD) {
+            Instant lastReview = lastReversalReviewAt.get(activeTrade.getId());
+            if (lastReview != null && Duration.between(lastReview, now).getSeconds() < REVERSAL_REVIEW_COOLDOWN_SECONDS) {
+                return;
+            }
+            lastReversalReviewAt.put(activeTrade.getId(), now);
+            SingleSymbolAiAdvisor.HoldingReviewDecision review = aiAdvisor.reviewOpenPosition(
+                    agent, symbol, agent.getActivePositionSide(), entryPrice, livePrice,
+                    activeTrade.getSlPrice(), activeTrade.getTpPrice(), pnlR, heldMinutes, view, atr14);
+            log.info("SingleSymbol reversal review agentId={} tradeId={} symbol={} held={}m pnlR={} close={} reason={}",
+                    agent.getId(), activeTrade.getId(), symbol, heldMinutes, String.format("%.2f", pnlR),
+                    review.shouldClose(), review.reason());
+            if (review.shouldClose()) {
+                String reason = String.format("趋势反转AI复判平仓(持仓%d分钟, %.2fR): %s", heldMinutes, pnlR, review.reason());
+                triggerSystemClose(agent, activeTrade, symbol, reason, now);
+            }
+        }
+    }
+
+    private void triggerSystemClose(
+            TradingAgentEntity agent,
+            SingleSymbolTradeRecordEntity activeTrade,
+            String symbol,
+            String reason,
+            Instant now
+    ) {
+        if (agent.getRunMode() == TradingAgentRunMode.PAPER) {
+            systemClosedTrades.put(activeTrade.getId(), reason);
+            agent.setLastSummary(reason);
+            return;
+        }
+        if (okxOrderGateway == null) return;
+        try {
+            OkxPositionMode mode = positionModeProvider == null ? OkxPositionMode.NET : positionModeProvider.positionMode();
+            String clOrdId = "CLOSE" + activeTrade.getId() + "T" + (now.toEpochMilli() % 1000000L);
+            Map<String, String> payload = new LinkedHashMap<>();
+            payload.put("instId", symbol);
+            payload.put("mgnMode", "isolated");
+            payload.put("autoCxl", "true");
+            payload.put("clOrdId", clOrdId);
+            String posSide = agent.getActivePositionSide();
+            if (mode == OkxPositionMode.LONG_SHORT && posSide != null && !posSide.isBlank() && !"net".equalsIgnoreCase(posSide)) {
+                payload.put("posSide", posSide);
+            }
+            okxOrderGateway.closePosition(payload, TradingOperationContext.of(
+                    TradingOperationType.CLOSE_POSITION, agent.getUserName(), clOrdId, "MANUAL_CLOSE")
+                    .withDirection(posSide));
+            systemClosedTrades.put(activeTrade.getId(), reason);
+            agent.setLastSummary(truncate("主动风控平仓中(" + symbol + "): " + reason, 500));
+            agent.setUpdatedAt(now);
+            agentRepository.save(agent);
+            log.info("SingleSymbol system close submitted agentId={} tradeId={} symbol={} posSide={} reason={}",
+                    agent.getId(), activeTrade.getId(), symbol, posSide, reason);
+        } catch (RuntimeException ex) {
+            log.warn("SingleSymbol system close failed agentId={} tradeId={} symbol={}: {}",
+                    agent.getId(), activeTrade.getId(), symbol, ex.getMessage());
+        }
     }
 
     /**
@@ -909,6 +1139,7 @@ public class SingleSymbolRealtimeTradingEngine {
         rec.setLeverage(leverage);
         rec.setContractSize(contractSize);
         rec.setEntryPrice(entryPrice);
+        if (agent.getRunMode() == TradingAgentRunMode.PAPER) rec.setReferenceEntryPrice(entryPrice);
         rec.setTpPrice(tpPrice);
         rec.setSlPrice(slPrice);
         rec.setFeeUsdt(openFeeUsdt == null ? BigDecimal.ZERO : openFeeUsdt.setScale(4, RoundingMode.HALF_UP));
@@ -931,24 +1162,58 @@ public class SingleSymbolRealtimeTradingEngine {
     }
 
     private void persistLedger(TradingAgentEntity agent, Runnable updateLedger) {
-        if (ledgerTransaction == null) {
+        persistLedger(agent, () -> {
             updateLedger.run();
-            agent.setRevision(agentRepository.flushRevision(agent));
-            return;
-        }
-        long committedRevision = ledgerTransaction.execute(status -> {
-            updateLedger.run();
-            return agentRepository.flushRevision(agent);
+            return null;
         });
-        agent.setRevision(committedRevision);
     }
 
-    private BigDecimal closeLatestTradeRecord(
-            Long agentId, BigDecimal exitPrice, BigDecimal realizedPnl, BigDecimal exchangeTotalFeeUsdt, Instant closedAt, BigDecimal fundingFee
-    ) {
-        if (tradeRecordRepository == null) return BigDecimal.ZERO;
+    private record LedgerUpdate<T>(T result, long revision) {}
+
+    private <T> T persistLedger(TradingAgentEntity agent, Supplier<T> updateLedger) {
+        Supplier<LedgerUpdate<T>> work = () -> new LedgerUpdate<>(updateLedger.get(), agentRepository.flushRevision(agent));
+        var committed = ledgerTransaction == null ? work.get() : ledgerTransaction.execute(status -> work.get());
+        agent.setRevision(committed.revision());
+        return committed.result();
+    }
+
+    private void reflectAfterCommit(TradingAgentEntity agent, SingleSymbolTradeRecordEntity trade, String reason) {
+        if (autoReflection == null || trade == null) return;
+        try {
+            String mode = agent.getRunMode() == TradingAgentRunMode.PAPER ? "PAPER" : trade.getExchangeMode();
+            if (mode == null || mode.isBlank()) mode = okxRestClient.tradingMode().name();
+            String tradeMode = mode;
+            if (TransactionSynchronizationManager.isSynchronizationActive()) {
+                // The ledger may have joined a caller's still-open transaction.
+                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                    @Override public void afterCommit() {
+                        autoReflection.submit(agent, trade, reason, tradeMode);
+                    }
+                });
+            } else {
+                autoReflection.submit(agent, trade, reason, tradeMode);
+            }
+        } catch (RuntimeException ex) {
+            log.warn("Could not schedule close reflection tradeId={}", trade.getId(), ex);
+        }
+    }
+
+    private record ClosedRecord(SingleSymbolTradeRecordEntity trade, BigDecimal incrementalFee) {}
+
+    private int recentClosedLosses(Long agentId) {
+        if (tradeRecordRepository == null || agentId == null) return 0;
+        return (int) tradeRecordRepository.findTop6ByAgentIdAndStatusOrderByClosedAtDesc(agentId, "CLOSED").stream()
+                .limit(3)
+                .takeWhile(t -> t.getRealizedPnlUsdt() != null && t.getRealizedPnlUsdt().signum() < 0)
+                .count();
+    }
+
+    private ClosedRecord closeLatestTradeRecord(Long agentId, SingleSymbolClosedPosition settlement) {
+        if (tradeRecordRepository == null) return new ClosedRecord(null, BigDecimal.ZERO);
         var opt = tradeRecordRepository.findFirstByAgentIdAndStatusOrderByOpenedAtDesc(agentId, "OPEN");
-        if (opt.isEmpty()) return BigDecimal.ZERO;
+        if (opt.isEmpty()) return new ClosedRecord(null, BigDecimal.ZERO);
+        BigDecimal exchangeTotalFeeUsdt = settlement.totalFeeUsdt();
+        BigDecimal realizedPnl = settlement.realizedPnl();
         SingleSymbolTradeRecordEntity rec = opt.get();
         BigDecimal prevFee = rec.getFeeUsdt();
         BigDecimal finalTotalFee = exchangeTotalFeeUsdt != null
@@ -956,18 +1221,18 @@ public class SingleSymbolRealtimeTradingEngine {
                 : prevFee.multiply(BigDecimal.valueOf(2)).setScale(4, RoundingMode.HALF_UP);
         BigDecimal incrementalFee = finalTotalFee.subtract(prevFee);
         rec.setStatus("CLOSED");
-        rec.setExitPrice(exitPrice);
+        rec.setExitPrice(settlement.closePrice());
         rec.setRealizedPnlUsdt(realizedPnl == null ? BigDecimal.ZERO : realizedPnl.setScale(4, RoundingMode.HALF_UP));
         rec.setFeeUsdt(finalTotalFee);
-        rec.setClosedAt(closedAt);
-        rec.setFundingFeeUsdt(fundingFee);
+        rec.setClosedAt(settlement.closedAt());
+        rec.setFundingFeeUsdt(settlement.fundingFeeUsdt());
         if (exitAudit != null && rec.getExitPolicyJson() != null) {
             exitAudit.settle(rec);
             log.info("Fixed-symbol settlement tradeId={} actualNet={} theoreticalNet={} fee={} funding={}",
-                    rec.getId(), realizedPnl, rec.getTheoreticalNetUsdt(), finalTotalFee, fundingFee);
+                    rec.getId(), realizedPnl, rec.getTheoreticalNetUsdt(), finalTotalFee, settlement.fundingFeeUsdt());
         }
         tradeRecordRepository.save(rec);
-        return incrementalFee;
+        return new ClosedRecord(rec, incrementalFee);
     }
 
     boolean refreshPartialEntry(TradingAgentEntity agent, String symbol) {
@@ -1019,7 +1284,7 @@ public class SingleSymbolRealtimeTradingEngine {
         }
     }
 
-    private boolean isPositionStillOpen(TradingAgentEntity agent, String symbol) {
+    private boolean isPositionStillOpen(TradingAgentEntity agent, String symbol, SingleSymbolTradeRecordEntity trade) {
         if (agent.getRunMode() == TradingAgentRunMode.PAPER) {
             // PAPER 模式下基于实时行情检查是否触及 TP/SL
             InMemoryMarketStateStore.SymbolMarketView view = marketStateStore.snapshot(symbol);
@@ -1030,6 +1295,11 @@ public class SingleSymbolRealtimeTradingEngine {
             BigDecimal tpPct = agent.getTpPct() != null && agent.getTpPct().signum() > 0 ? agent.getTpPct() : DEFAULT_TP_PCT;
             BigDecimal slPct = agent.getSlPct() != null && agent.getSlPct().signum() > 0 ? agent.getSlPct() : DEFAULT_SL_PCT;
             boolean isLong = "long".equalsIgnoreCase(agent.getActivePositionSide());
+            if (trade != null && trade.getInitialRisk() != null && trade.getSlPrice() != null
+                    && (isLong ? price.compareTo(trade.getSlPrice()) <= 0 : price.compareTo(trade.getSlPrice()) >= 0)) {
+                systemClosedTrades.putIfAbsent(trade.getId(), "触及黄灯保护止损");
+                return false;
+            }
             BigDecimal pctMove = price.subtract(agent.getActiveEntryPrice())
                     .divide(agent.getActiveEntryPrice(), 6, RoundingMode.HALF_UP)
                     .multiply(BigDecimal.valueOf(100));

@@ -4,6 +4,9 @@ import com.example.quant.account.OkxCredentialStore;
 import com.example.quant.account.PositionSnapshotService;
 import com.example.quant.account.dto.PositionSummary;
 import com.example.quant.agent.platform.AgentMemoryService;
+import com.example.quant.agent.platform.DirectionSignalAuditService;
+import com.example.quant.news.NewsDirectionGuard;
+import java.time.Instant;
 import com.example.quant.agent.platform.SaveAgentMemoryRequest;
 import com.example.quant.agent.platform.SaveTradingAgentRequest;
 import com.example.quant.agent.platform.SingleSymbolRealtimeTradingEngine;
@@ -84,6 +87,31 @@ public class TradingAgentController {
         this.memoryService = memoryService;
         this.wsPool = wsPool;
         this.systemControlService = systemControlService;
+    }
+
+    @RestController
+    @RequestMapping("/api/trading-agents")
+    public static class DirectionReports {
+        private final DirectionSignalAuditService audit;
+        private final NewsDirectionGuard news;
+
+        public DirectionReports(DirectionSignalAuditService audit, NewsDirectionGuard news) {
+            this.audit = audit;
+            this.news = news;
+        }
+
+        @GetMapping("/direction-audit/stats")
+        public DirectionSignalAuditService.Report directionStats(@RequestParam(defaultValue = "24") int hours,
+                                                                @RequestParam(required = false) String symbol) {
+            if (hours < 1) throw new org.springframework.web.server.ResponseStatusException(
+                    org.springframework.http.HttpStatus.BAD_REQUEST, "hours must be positive");
+            return audit.stats(AuthUserContext.currentUsername().orElseThrow(), hours, symbol);
+        }
+
+        @GetMapping("/news/status")
+        public Object newsStatus() {
+            return news.status(null, Instant.now());
+        }
     }
 
     @GetMapping("/exit-policy/defaults")

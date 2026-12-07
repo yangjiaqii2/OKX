@@ -1,7 +1,9 @@
 package com.example.quant.agent.platform;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
 
 public record TradingAgentView(
@@ -16,7 +18,6 @@ public record TradingAgentView(
         int maxLeverage,
         int minTotalScore,
         int minFinalRankScore,
-        BigDecimal maxSingleLossPct,
         BigDecimal maxDailyLossPct,
         String directionPreference,
         String symbolWhitelist,
@@ -43,6 +44,7 @@ public record TradingAgentView(
         Instant nextTradeAt,
         String activePositionSide,
         BigDecimal activeEntryPrice,
+        BigDecimal activeContractSize,
         BigDecimal activeMarginUsdt,
         boolean exitOnly,
         Map<String, String> exitPolicyOverrides,
@@ -54,6 +56,30 @@ public record TradingAgentView(
     }
 
     public static TradingAgentView from(TradingAgentEntity entity, ExitPolicyResolver resolver) {
+        return from(entity, resolver, null, List.of());
+    }
+
+    static TradingAgentView from(TradingAgentEntity entity, ExitPolicyResolver resolver,
+                                 SingleSymbolTradeRecordEntity trade, List<SingleSymbolProtectionLeg> legs) {
+        BigDecimal partialRealized = BigDecimal.ZERO;
+        BigDecimal activeSize = entity.getActiveContractSize();
+        BigDecimal activeMargin = entity.getActiveMarginUsdt();
+        if (trade != null && trade.getContractSize() != null && trade.getContractSize().signum() > 0) {
+            BigDecimal initialSize = trade.getContractSize();
+            BigDecimal filled = BigDecimal.ZERO;
+            for (var leg : legs) {
+                if (leg.confirmedFill == null || leg.confirmedFill.signum() <= 0) continue;
+                filled = filled.add(leg.confirmedFill);
+                BigDecimal net = SingleSymbolExitAudit.realizedNetUsdt(trade, leg);
+                if (net != null) partialRealized = partialRealized.add(net);
+            }
+            if (filled.signum() > 0 && filled.compareTo(initialSize) < 0) {
+                activeSize = initialSize.subtract(filled);
+                if (trade.getMarginUsdt() != null) {
+                    activeMargin = trade.getMarginUsdt().multiply(activeSize).divide(initialSize, 4, RoundingMode.HALF_UP);
+                }
+            }
+        }
         boolean fixed = entity.getMode() == TradingAgentMode.SINGLE_SYMBOL;
         return new TradingAgentView(
                 entity.getId(),
@@ -67,7 +93,6 @@ public record TradingAgentView(
                 entity.getMaxLeverage(),
                 entity.getMinTotalScore(),
                 entity.getMinFinalRankScore(),
-                entity.getMaxSingleLossPct(),
                 entity.getMaxDailyLossPct(),
                 entity.getDirectionPreference().name(),
                 entity.getSymbolWhitelist(),
@@ -84,9 +109,9 @@ public record TradingAgentView(
                 entity.getUpdatedAt(),
                 entity.getMode().name(),
                 entity.getActiveSymbol(),
-                entity.getCumulativeRealizedPnlUsdt(),
+                entity.getCumulativeRealizedPnlUsdt().add(partialRealized).setScale(4, RoundingMode.HALF_UP),
                 entity.getCumulativeFeeUsdt(),
-                entity.currentEquityUsdt(),
+                entity.currentEquityUsdt().add(partialRealized).setScale(4, RoundingMode.HALF_UP),
                 entity.nextOrderMarginUsdt(),
                 entity.getTpPct(),
                 entity.getSlPct(),
@@ -94,7 +119,8 @@ public record TradingAgentView(
                 entity.getNextTradeAt(),
                 entity.getActivePositionSide(),
                 entity.getActiveEntryPrice(),
-                entity.getActiveMarginUsdt(),
+                activeSize,
+                activeMargin,
                 entity.isExitOnly(),
                 fixed ? ExitPolicyResolver.overrides(entity) : null,
                 fixed && entity.getRunMode() == TradingAgentRunMode.AUTO ? resolver.describe(entity, entity.getActiveSymbol()) : null,

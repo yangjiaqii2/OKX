@@ -17,6 +17,8 @@ import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 class SingleSymbolLiveEntryTest {
     private static final String SYMBOL = "BTC-USDT-SWAP";
@@ -155,20 +157,44 @@ class SingleSymbolLiveEntryTest {
     }
 
     @Test
-    void newAutoLongRebasesAdvisorDistanceOntoFreshAskAndSizesUsingRoundedStop() {
-        agent.setAllocatedBudgetUsdt(new BigDecimal("1000"));
-        agent.setMaxSingleLossPct(new BigDecimal("0.5"));
+    void newAutoLongRebasesStopOntoFreshAskAndCapsSizeByEquity() {
+        agent.setAllocatedBudgetUsdt(new BigDecimal("100"));
         acceptOrder();
         var fill = service.open(agent, SYMBOL, "long", new BigDecimal("50000"), new BigDecimal("100"),
                 new BigDecimal("99"), service.policyFor(agent, SYMBOL), "model", "reason", null, rules, List.of(10));
         assertEquals(0, new BigDecimal("80001").compareTo(fill.intent().price()));
         assertEquals(0, new BigDecimal("79200.9").compareTo(fill.intent().sl()));
-        assertEquals(0, new BigDecimal("0.5").compareTo(fill.intent().size()));
-        BigDecimal price = fill.intent().price();
-        BigDecimal perContract = price.subtract(fill.intent().sl()).add(price.multiply(new BigDecimal("0.0012")))
-                .multiply(rules.contractValue());
-        assertTrue(perContract.multiply(fill.intent().size()).compareTo(new BigDecimal("5")) <= 0);
-        assertTrue(perContract.multiply(fill.intent().size().add(rules.lotSize())).compareTo(new BigDecimal("5")) > 0);
+        assertEquals(0, new BigDecimal("1.1").compareTo(fill.intent().size()));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"600, 18", "-300, 7.8"})
+    void maxContractsTracksCurrentEquityIncludingRealizedPnl(BigDecimal realizedPnl, BigDecimal expectedContracts) {
+        agent.setAllocatedBudgetUsdt(new BigDecimal("1000"));
+        agent.setCumulativeRealizedPnlUsdt(realizedPnl);
+        var plan = SingleSymbolEntryRisk.plan(agent, SYMBOL, "long", new BigDecimal("80000"), rules,
+                service.policyFor(agent, SYMBOL), null, null, 10);
+        assertEquals(0, expectedContracts.compareTo(plan.maxContracts()));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"0.6,6.7", "0.3,3.3", "0.01,1.1", "2,11.2"})
+    void riskMultiplierScalesBufferedNotionalOnEitherSide(double multiplier, BigDecimal expectedContracts) {
+        agent.setAllocatedBudgetUsdt(new BigDecimal("1000"));
+        var policy = service.policyFor(agent, SYMBOL);
+        BigDecimal entry = new BigDecimal("80000");
+        for (String side : List.of("long", "short")) {
+            var plan = SingleSymbolEntryRisk.plan(agent, SYMBOL, side, entry, rules, policy, null, null, 10, multiplier);
+            assertEquals(0, expectedContracts.compareTo(plan.maxContracts()));
+        }
+    }
+
+    @Test
+    void rejectsSizeBelowMinimumAfterMarginBuffer() {
+        agent.setAllocatedBudgetUsdt(new BigDecimal("17"));
+        assertTrue(assertThrows(SingleSymbolLiveEntry.EntryRiskException.class, () ->
+                SingleSymbolEntryRisk.plan(agent, SYMBOL, "short", new BigDecimal("80000"), rules,
+                        service.policyFor(agent, SYMBOL), null, null, 10)).getMessage().contains("ENTRY_RISK_MIN_SIZE"));
     }
 
     @Test
@@ -177,9 +203,25 @@ class SingleSymbolLiveEntryTest {
                 tier("0", "9.9", "0.003", "100"), tier("9.9", "10000", "0.010", "50"))));
         when(rest.publicGet(contains("position-tiers"))).thenReturn(tiers);
         acceptOrder();
-        assertEquals(50, open().intent().leverage());
+        var intent = open().intent();
+        assertEquals(50, intent.leverage());
+        assertEquals(0, new BigDecimal("1.5").compareTo(ExitPolicy.fromJson(intent.exitPolicyJson()).tp1R()));
+        assertTrue(intent.reason().contains("杠杆50x止盈按ROE校准"));
+        assertEquals(intent.exitPolicyJson(), service.pending(agent).exitPolicyJson());
         verify(gateway, never()).setLeverage(argThat(body -> "100".equals(body.get("lever"))));
         verify(gateway).setLeverage(argThat(body -> "50".equals(body.get("lever"))));
+    }
+
+    @Test
+    void manualLockConflictRetriesTheLowerTierBeforeAnyExchangeWrite() {
+        new ExitPolicyResolver().setOverrides(agent, SYMBOL, Map.of("rPct", "0.40", "stage1LockR", "0.80", "stage2LockR", "1"));
+        acceptOrder();
+        var intent = open().intent();
+        var frozen = ExitPolicy.fromJson(intent.exitPolicyJson());
+        assertEquals(50, intent.leverage());
+        assertEquals(0, new BigDecimal("0.80").compareTo(frozen.stage1LockR()));
+        assertEquals(0, new BigDecimal("1.5").compareTo(frozen.tp1R()));
+        verify(gateway, never()).setLeverage(argThat(body -> "100".equals(body.get("lever"))));
     }
 
     @Test
@@ -214,7 +256,7 @@ class SingleSymbolLiveEntryTest {
         var resolver = new ExitPolicyResolver();
         var bounds = new SingleSymbolEntryRisk.Tier(new BigDecimal("0.01"), BigDecimal.valueOf(100));
         for (String side : List.of("long", "short")) {
-            var plan = SingleSymbolEntryRisk.plan(agent, SYMBOL, side, new BigDecimal("80000"), rules, resolver.resolve(agent, SYMBOL), null, null);
+            var plan = SingleSymbolEntryRisk.plan(agent, SYMBOL, side, new BigDecimal("80000"), rules, resolver.resolve(agent, SYMBOL), null, null, 10);
             var fresh = new SingleSymbolEntryRisk.Mark(plan.entry(), System.currentTimeMillis());
             assertTrue(SingleSymbolEntryRisk.liquidationSafe(plan, 10, bounds, fresh));
             assertFalse(SingleSymbolEntryRisk.liquidationSafe(plan, 100, bounds, fresh));
@@ -225,18 +267,19 @@ class SingleSymbolLiveEntryTest {
 
     @Test
     void tooTightSignalsWidenOutwardForLongAndShortAndRetainAnExactBoundary() {
-        var policy = service.policyFor(agent, SYMBOL).withFeePct(new BigDecimal("0.09")); // C = 0.20%, 3C = 0.60%
+        var policy = service.policyFor(agent, SYMBOL).withRiskPct(new BigDecimal("0.40"))
+                .withFeePct(new BigDecimal("0.09")); // C = 0.20%, 3C = 0.60%
         for (String side : List.of("long", "short")) {
             boolean isLong = side.equals("long");
             BigDecimal suggestedStop = new BigDecimal(isLong ? "99.8" : "100.2");
             var aligned = SingleSymbolEntryRisk.plan(agent, SYMBOL, side, new BigDecimal("100"), rules, policy,
-                    new BigDecimal("100"), suggestedStop);
+                    new BigDecimal("100"), suggestedStop, 10);
             assertEquals(0, aligned.policy().rPct().compareTo(new BigDecimal("0.6")));
             var fresh = SingleSymbolEntryRisk.plan(agent, SYMBOL, side, new BigDecimal("102"), rules, policy,
-                    new BigDecimal("100"), suggestedStop);
+                    new BigDecimal("100"), suggestedStop, 10);
             assertEquals(0, fresh.stop().compareTo(new BigDecimal(isLong ? "101.3" : "102.7")));
             assertTrue(fresh.policy().rPct().compareTo(new BigDecimal("0.6")) > 0);
-            var fallback = SingleSymbolEntryRisk.plan(agent, SYMBOL, side, new BigDecimal("102"), rules, policy,null,null);
+            var fallback = SingleSymbolEntryRisk.plan(agent, SYMBOL, side, new BigDecimal("102"), rules, policy,null,null, 10);
             assertEquals(fresh.stop(), fallback.stop());
         }
     }

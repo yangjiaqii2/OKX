@@ -55,7 +55,7 @@ export function ExitPolicyEditor({ symbol, overrides, onChange }: {
   }
 
   return (
-    <details onToggle={(event) => setExpanded(event.currentTarget.open)} className="rounded-[24px] border border-line bg-raised p-5 sm:p-6">
+    <details onToggle={(event) => setExpanded(event.currentTarget.open)} className="rounded-[20px] border border-line bg-raised p-4 sm:rounded-[24px] sm:p-6">
       <summary className="cursor-pointer font-semibold text-ink">{t('三档止盈和分段止损（选填）')}</summary>
       <p className="mt-2 text-[12px] text-muted">{t('AI 在每次开仓前补全留空的策略参数，手填值优先。AI 方案缺失或无效时，本轮跳过开仓。')}</p>
       {error && <p role="alert" className="mt-2 text-down">{t('无法读取合约默认值')}</p>}

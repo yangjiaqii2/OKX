@@ -28,7 +28,7 @@ final class SingleSymbolLadderExecution {
     }
 
     void reconcile(SingleSymbolTradeRecordEntity trade, PositionSummary position, JsonNode entry,
-                   OkxInstrumentRules rules, List<JsonNode> pending) {
+                   OkxInstrumentRules rules, List<JsonNode> pending, BigDecimal yellowLightStop) {
         var policy = ExitPolicy.fromJson(trade.getExitPolicyJson());
         var book = new SingleSymbolExitOrders(legs, gateway, trade, entry, pending);
         BigDecimal initial = positive(entry,"accFillSz");
@@ -84,15 +84,15 @@ final class SingleSymbolLadderExecution {
                     trade.getId(),stage,mark,favorable,total(book.legs,"P"),total(book.legs,"Q"));
         }
         trade.setProtectionStage(stage);
-        BigDecimal desired = tighter(initialStop,floor,isLong);
+        BigDecimal desired = tighter(tighter(initialStop, floor, isLong), yellowLightStop, isLong);
         if (stage == 0 && quantityComparison == 0 && favorable != null && trade.getInitialRisk() != null
                 && trade.getInitialRisk().signum() > 0 && trade.getInitialNotionalUsdt() != null
                 && trade.getInitialNotionalUsdt().signum() > 0) {
             SymbolProfile profile = SymbolProfile.classify(trade.getSymbol(), price, null, null);
-            BigDecimal earlyR = profile.earlyBreakEvenR();
+            BigDecimal earlyR = effectiveEarlyBreakEvenR(profile, trade.getLeverage(), policy);
             if (earlyR != null && earlyR.signum() > 0 && earlyR.compareTo(policy.tp1R()) < 0) {
                 BigDecimal earlyDist = trade.getInitialRisk().multiply(earlyR);
-                BigDecimal earlyTrigger = price.add(isLong ? earlyDist : earlyDist.negate());
+                BigDecimal earlyTrigger = price.add(isLong ? earlyDist : earlyDist.negate(), PRECISION);
                 if (crossed(favorable, earlyTrigger, isLong)) {
                     var earlyBreakEven = ExitLadder.breakEven(price, isLong, policy.costFraction(), BigDecimal.ZERO,
                             trade.getInitialNotionalUsdt(), BigDecimal.ONE, rules.tickSize());
@@ -308,7 +308,16 @@ final class SingleSymbolLadderExecution {
                 : ExitResult.EXTERNAL_OR_UNATTRIBUTED;
     }
 
-    private static BigDecimal tighter(BigDecimal a, BigDecimal b, boolean isLong) {
+    static BigDecimal effectiveEarlyBreakEvenR(SymbolProfile profile, Integer leverage, ExitPolicy policy) {
+        if (leverage == null || leverage < 25) return profile.earlyBreakEvenR();
+        BigDecimal risk = policy.effectiveRiskFraction();
+        BigDecimal costFloor = policy.costFraction().multiply(new BigDecimal("1.10"));
+        BigDecimal roeMove = new BigDecimal("0.225").divide(BigDecimal.valueOf(leverage), PRECISION);
+        BigDecimal early = roeMove.max(costFloor).divide(risk, PRECISION).max(new BigDecimal("0.50"));
+        return early.compareTo(policy.tp1R()) < 0 ? early : null;
+    }
+
+    static BigDecimal tighter(BigDecimal a, BigDecimal b, boolean isLong) {
         if (a == null) return b;
         if (b == null) return a;
         return isLong ? a.max(b) : a.min(b);

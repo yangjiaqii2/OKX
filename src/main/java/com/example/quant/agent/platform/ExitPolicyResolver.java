@@ -8,6 +8,8 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.math.BigDecimal;
+import java.math.MathContext;
+import java.math.RoundingMode;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -18,12 +20,13 @@ import org.springframework.stereotype.Service;
 @Service
 public class ExitPolicyResolver {
     private static final TypeReference<Map<String, String>> STRING_MAP = new TypeReference<>() {};
+    private static final BigDecimal AUTO_STOP_FLOOR_PCT = new BigDecimal("1.50");
     static final List<String> STRATEGY_FIELDS = List.of("rPct", "tp1R", "tp2R", "tp3R", "tp1Pct", "tp2Pct",
             "stage1LockR", "stage2LockR");
     private static final Map<String, String> DEFAULTS = Map.ofEntries(
-            Map.entry("rPct", "0.40"), Map.entry("tp1R", "1"), Map.entry("tp2R", "2"), Map.entry("tp3R", "3"),
-            Map.entry("tp1Pct", "30"), Map.entry("tp2Pct", "30"), Map.entry("feePct", "0.05"),
-            Map.entry("stage1LockR", "0"), Map.entry("stage2LockR", "1"),
+            Map.entry("rPct", "1.00"), Map.entry("tp1R", "1.5"), Map.entry("tp2R", "2.5"), Map.entry("tp3R", "4.0"),
+            Map.entry("tp1Pct", "30"), Map.entry("tp2Pct", "35"), Map.entry("feePct", "0.05"),
+            Map.entry("stage1LockR", "0"), Map.entry("stage2LockR", "1.0"),
             Map.entry("slipPct", "0.05"), Map.entry("liquidationBufferPct", "0.10"), Map.entry("singleTpLevel", "3"),
             Map.entry("postOnlyMaxRetries", "2"), Map.entry("postOnlyMaxDeviationPct", "0.05"),
             Map.entry("tp1Type", "POST_ONLY"), Map.entry("tp2Type", "POST_ONLY"),
@@ -59,9 +62,12 @@ public class ExitPolicyResolver {
         }
         try {
             var policy = ExitPolicy.JSON.treeToValue(values, ExitPolicy.class);
-            if (missing.contains("rPct") && (policy.rPct().compareTo(new BigDecimal("0.3")) < 0
-                    || policy.rPct().compareTo(new BigDecimal("1.5")) > 0))
-                throw new IllegalArgumentException("AI risk outside supported range");
+            if (missing.contains("rPct")) {
+                if (policy.rPct().compareTo(new BigDecimal("0.3")) < 0 || policy.rPct().compareTo(new BigDecimal("4.5")) > 0)
+                    throw new IllegalArgumentException("AI risk outside supported range");
+                // Enforce the floor even when no 15m candles are available for ATR adaptation.
+                policy = policy.withRiskPct(policy.rPct().max(AUTO_STOP_FLOOR_PCT));
+            }
             for (String target : List.of("tp1R", "tp2R", "tp3R")) {
                 if (missing.contains(target) && new BigDecimal(values.path(target).asText()).compareTo(BigDecimal.TEN) > 0)
                     throw new IllegalArgumentException("AI target exceeds 10R");
@@ -71,6 +77,97 @@ public class ExitPolicyResolver {
             return new EntryPolicy(policy, "止盈止损由 AI 补全 " + String.join("、", missing));
         } catch (IllegalArgumentException | JsonProcessingException ex) {
             return new EntryPolicy(null, "AI 止盈止损方案与手填值合并后未通过校验，本轮跳过开仓");
+        }
+    }
+
+    static ExitPolicy adaptVolatilityStop(TradingAgentEntity agent, ExitPolicy policy, double atr15mPct) {
+        if (policy == null || !Double.isFinite(atr15mPct) || atr15mPct <= 0) return policy;
+        if (overrides(agent).containsKey("rPct")) return policy;
+        double pct = Math.max(AUTO_STOP_FLOOR_PCT.doubleValue(), Math.min(4.5, 2.5 * atr15mPct * 100.0));
+        BigDecimal atrStop = BigDecimal.valueOf(pct).setScale(2, RoundingMode.HALF_UP);
+        return atrStop.compareTo(policy.rPct()) > 0 ? policy.withRiskPct(atrStop) : policy;
+    }
+
+    static ExitPolicy adaptRangeReversionTargets(TradingAgentEntity agent, ExitPolicy policy, boolean rangeMode) {
+        if (!rangeMode || policy == null) return policy;
+        var manual = overrides(agent);
+        ExitPolicy adapted = policy.withLadder(
+                manual.containsKey("tp1R") ? policy.tp1R() : new BigDecimal("0.9"),
+                manual.containsKey("tp2R") ? policy.tp2R() : new BigDecimal("1.5"),
+                manual.containsKey("tp3R") ? policy.tp3R() : new BigDecimal("1.8"),
+                manual.containsKey("tp1Pct") ? policy.tp1Pct() : BigDecimal.valueOf(50),
+                manual.containsKey("tp2Pct") ? policy.tp2Pct() : BigDecimal.valueOf(40),
+                policy.stage1LockR(), manual.containsKey("stage2LockR") ? policy.stage2LockR() : new BigDecimal("0.50"));
+        validateStopTargets(adapted);
+        return adapted;
+    }
+
+    private static BigDecimal roeCapR(int roePercent, int leverage, BigDecimal risk) {
+        return BigDecimal.valueOf(roePercent, 2).divide(risk.multiply(BigDecimal.valueOf(leverage)),
+                MathContext.DECIMAL128);
+    }
+
+    static ExitPolicy calibrate(TradingAgentEntity agent, ExitPolicy policy, int leverage) {
+        if (leverage < 25) return policy;
+        var manual = overrides(agent);
+        boolean high = leverage >= 50;
+        BigDecimal risk = policy.effectiveRiskFraction();
+        BigDecimal firstFloor = policy.costFraction().multiply(new BigDecimal("1.25"))
+                .divide(risk, MathContext.DECIMAL128).max(new BigDecimal(high ? "0.65" : "0.70"));
+        BigDecimal secondFloor = new BigDecimal(high ? "1.35" : "1.40");
+        BigDecimal thirdFloor = new BigDecimal(high ? "2.10" : "2.20");
+        BigDecimal gap2 = new BigDecimal(high ? "0.50" : "0.55");
+        BigDecimal gap3 = new BigDecimal(high ? "0.65" : "0.70");
+        BigDecimal first = policy.tp1R();
+        BigDecimal second = policy.tp2R();
+        BigDecimal third = policy.tp3R();
+
+        // A fixed later target limits how far out an earlier generated target can be placed.
+        if (!manual.containsKey("tp1R")) {
+            first = first.min(roeCapR(high ? 30 : 32, leverage, risk)).max(firstFloor);
+            if (manual.containsKey("tp2R")) first = first.min(second.subtract(gap2));
+            else if (manual.containsKey("tp3R")) first = first.min(third.subtract(gap3).subtract(gap2));
+            if (first.compareTo(firstFloor) < 0) throw new LeveragePolicyConflict(leverage);
+        }
+        if (!manual.containsKey("tp2R")) {
+            BigDecimal minimum = secondFloor.max(first.add(gap2));
+            second = second.min(roeCapR(high ? 60 : 65, leverage, risk)).max(minimum);
+            if (manual.containsKey("tp3R")) second = second.min(third.subtract(gap3));
+            if (second.compareTo(minimum) < 0) throw new LeveragePolicyConflict(leverage);
+        }
+        if (!manual.containsKey("tp3R")) {
+            third = third.min(roeCapR(high ? 95 : 105, leverage, risk)).max(thirdFloor).max(second.add(gap3));
+        }
+
+        BigDecimal lock1 = policy.stage1LockR();
+        BigDecimal lock2 = policy.stage2LockR();
+        if (lock1.compareTo(first) >= 0) {
+            if (manual.containsKey("stage1LockR")) throw new LeveragePolicyConflict(leverage);
+            lock1 = first.multiply(new BigDecimal("0.45"));
+        }
+        if (lock2.compareTo(second) >= 0) {
+            if (manual.containsKey("stage2LockR")) throw new LeveragePolicyConflict(leverage);
+            lock2 = first;
+        }
+
+        BigDecimal firstPct = policy.tp1Pct();
+        BigDecimal secondPct = policy.tp2Pct();
+        BigDecimal stageLimit = BigDecimal.valueOf(40);
+        BigDecimal combinedLimit = BigDecimal.valueOf(80);
+        if (!manual.containsKey("tp1Pct")) {
+            firstPct = firstPct.min(stageLimit);
+            if (manual.containsKey("tp2Pct")) firstPct = firstPct.min(combinedLimit.subtract(secondPct));
+        }
+        if (!manual.containsKey("tp2Pct")) {
+            secondPct = secondPct.min(stageLimit).min(combinedLimit.subtract(firstPct));
+        }
+        if (firstPct.signum() <= 0 || secondPct.signum() <= 0) throw new LeveragePolicyConflict(leverage);
+        return policy.withLadder(first, second, third, firstPct, secondPct, lock1, lock2);
+    }
+
+    static final class LeveragePolicyConflict extends SingleSymbolLiveEntry.EntryRiskException {
+        LeveragePolicyConflict(int leverage) {
+            super("ENTRY_EXIT_POLICY_CONFLICT: " + leverage + "x 止盈目标、锁盈位置或分仓比例与手填参数冲突");
         }
     }
 

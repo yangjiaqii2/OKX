@@ -11,7 +11,10 @@ public record AgentMemoryView(
         boolean pinned,
         boolean enabled,
         Instant createdAt,
-        Instant updatedAt
+        Instant updatedAt,
+        String source,
+        String tradeMode,
+        Long sourceTradeId
 ) {
     public static AgentMemoryView from(AgentMemoryEntity entity) {
         return new AgentMemoryView(
@@ -23,7 +26,10 @@ public record AgentMemoryView(
                 entity.isPinned(),
                 entity.isEnabled(),
                 entity.getCreatedAt(),
-                entity.getUpdatedAt()
+                entity.getUpdatedAt(),
+                entity.getSource(),
+                entity.getTradeMode(),
+                entity.getSourceTradeId()
         );
     }
 }

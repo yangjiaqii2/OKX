@@ -10,6 +10,7 @@ import java.time.Instant;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -19,7 +20,6 @@ public class TradingAgentService {
     public static final int MAX_AGENTS_PER_USER = 5;
     public static final int PLATFORM_HARD_MAX_LEVERAGE = 100;
     public static final int PLATFORM_HARD_MAX_POSITIONS = 3;
-    public static final BigDecimal PLATFORM_HARD_MAX_SINGLE_LOSS_PCT = new BigDecimal("5.0");
     public static final BigDecimal PLATFORM_HARD_MAX_DAILY_LOSS_PCT = new BigDecimal("5.0");
     public static final BigDecimal PLATFORM_MIN_BUDGET_USDT = new BigDecimal("10");
 
@@ -31,6 +31,8 @@ public class TradingAgentService {
     private final OkxCredentialStore okxCredentialStore;
     private final ObjectMapper objectMapper;
     private AgentSymbolBindingService bindingService;
+    private SingleSymbolTradeRecordRepository tradeRecords;
+    private SingleSymbolProtectionLegRepository protectionLegs;
     private ExitPolicyResolver exitPolicies = new ExitPolicyResolver();
 
     @org.springframework.beans.factory.annotation.Autowired
@@ -38,8 +40,22 @@ public class TradingAgentService {
         this.exitPolicies = exitPolicies;
     }
 
+    @Autowired(required = false)
+    void configurePositionRepositories(SingleSymbolTradeRecordRepository tradeRecords,
+                                       SingleSymbolProtectionLegRepository protectionLegs) {
+        this.tradeRecords = tradeRecords;
+        this.protectionLegs = protectionLegs;
+    }
+
     private TradingAgentView toView(TradingAgentEntity entity) {
-        return TradingAgentView.from(entity, exitPolicies);
+        String side = entity.getActivePositionSide();
+        if (side == null || side.isBlank() || tradeRecords == null || protectionLegs == null) {
+            return TradingAgentView.from(entity, exitPolicies);
+        }
+        return tradeRecords.findFirstByAgentIdAndStatusOrderByOpenedAtDesc(entity.getId(), "OPEN")
+                .map(trade -> TradingAgentView.from(entity, exitPolicies, trade,
+                        protectionLegs.findByTradeIdOrderByGenerationAsc(trade.getId())))
+                .orElseGet(() -> TradingAgentView.from(entity, exitPolicies));
     }
 
     public ExitPolicyResolver.Resolved exitPolicyDefaults(String symbol) {
@@ -178,9 +194,6 @@ public class TradingAgentService {
         entity.setMaxLeverage(maxLeverage);
         entity.setMinTotalScore(minTotalScore);
         entity.setMinFinalRankScore(minFinalRankScore);
-        if (request.maxSingleLossPct() != null) {
-            entity.setMaxSingleLossPct(singleLossPercentage(request.maxSingleLossPct(), singleSymbol != null));
-        }
         entity.setMaxDailyLossPct(maxDailyLoss);
         entity.setDirectionPreference(direction);
         if (request.entryDirection() != null) entity.setEntryDirection(request.entryDirection());
@@ -477,16 +490,6 @@ public class TradingAgentService {
 
     private static int clamp(int value, int min, int max) {
         return Math.max(min, Math.min(max, value));
-    }
-
-    private static BigDecimal singleLossPercentage(BigDecimal value, boolean fixedSymbol) {
-        BigDecimal minimum = new BigDecimal("0.2");
-        if (!fixedSymbol) return clampDecimal(value, minimum, PLATFORM_HARD_MAX_SINGLE_LOSS_PCT);
-        if (value.compareTo(minimum) < 0 || value.compareTo(BigDecimal.valueOf(100)) > 0
-                || value.stripTrailingZeros().scale() > 3) {
-            throw new IllegalArgumentException("单笔可承受亏损上限须为 0.2% 至 100%，最多三位小数");
-        }
-        return value;
     }
 
     private static BigDecimal clampDecimal(BigDecimal value, BigDecimal min, BigDecimal max) {

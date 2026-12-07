@@ -60,6 +60,19 @@ public record ExitPolicy(BigDecimal rPct, BigDecimal tp1R, BigDecimal tp2R, BigD
 
     public BigDecimal minimumRiskFraction() { return costFraction().multiply(BigDecimal.valueOf(3)); }
 
+    BigDecimal effectiveRiskFraction() { return riskFraction().max(minimumRiskFraction()); }
+
+    ExitPolicy withLadder(BigDecimal first, BigDecimal second, BigDecimal third, BigDecimal lock1, BigDecimal lock2) {
+        return withLadder(first, second, third, tp1Pct, tp2Pct, lock1, lock2);
+    }
+
+    ExitPolicy withLadder(BigDecimal first, BigDecimal second, BigDecimal third, BigDecimal firstPct,
+                          BigDecimal secondPct, BigDecimal lock1, BigDecimal lock2) {
+        return new ExitPolicy(rPct, first, second, third, firstPct, secondPct, feePct, slipPct, liquidationBufferPct,
+                singleTpLevel, postOnlyMaxRetries, postOnlyMaxDeviationPct, tp1Type, tp2Type, tp3Type, stopType,
+                feeSource, lock1, lock2);
+    }
+
     public ExitPolicy withRiskPct(BigDecimal effectivePct) {
         return new ExitPolicy(effectivePct, tp1R, tp2R, tp3R, tp1Pct, tp2Pct, feePct, slipPct, liquidationBufferPct,
                 singleTpLevel, postOnlyMaxRetries, postOnlyMaxDeviationPct, tp1Type, tp2Type, tp3Type, stopType, feeSource,

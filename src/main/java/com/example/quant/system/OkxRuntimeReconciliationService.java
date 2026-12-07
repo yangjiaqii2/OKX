@@ -14,6 +14,8 @@ import java.util.Locale;
 import java.util.Set;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.transaction.annotation.Transactional;
 
 @Service
 public class OkxRuntimeReconciliationService {
@@ -50,12 +52,14 @@ public class OkxRuntimeReconciliationService {
         this.tradingAgentRepository = tradingAgentRepository;
     }
 
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
     public Result reconcile(String owner) {
         if (owner == null || owner.isBlank()) {
             return new Result(false, "TRADING_OWNER_MISSING", 0);
         }
         try {
-            return AuthUserContext.callAs(owner, this::reconcileCurrentOwner);
+            return OkxCurrentOrderSyncService.withOwnerLock(owner,
+                    () -> AuthUserContext.callAs(owner, this::reconcileCurrentOwner));
         } catch (RuntimeException ex) {
             return new Result(false, "EXCHANGE_RECONCILIATION_FAILED", 0);
         }

@@ -8,12 +8,13 @@ export function LanguageSwitch({ className = '' }: { className?: string }) {
   return (
     <button
       type="button"
-      className={`text-[13px] font-medium leading-5 text-ink ${className}`}
+      className={`inline-flex h-8 items-center justify-center rounded-lg px-2 text-[12px] font-medium leading-none text-muted transition-colors hover:bg-sunken hover:text-ink sm:px-2.5 sm:text-[13px] sm:text-ink ${className}`}
       aria-label={label}
       title={label}
       onClick={() => setLanguage(target)}
     >
-      <span lang={target}>{english ? '简体中文' : 'English'}</span>
+      <span lang={target} className="sm:hidden">{english ? '中' : 'EN'}</span>
+      <span lang={target} className="hidden sm:inline">{english ? '简体中文' : 'English'}</span>
     </button>
   );
 }

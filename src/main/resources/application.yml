@@ -13,6 +13,27 @@ spring:
     enabled: true
 
 quant:
+  ai-agent:
+    price-action-mode: ${QUANT_AI_AGENT_PRICE_ACTION_MODE:true}
+  direction-engine:
+    yellow-light-enabled: ${QUANT_DIRECTION_ENGINE_YELLOW_LIGHT_ENABLED:true}
+    enabled: ${QUANT_DIRECTION_ENGINE_ENABLED:true}
+    skip-chop: ${QUANT_DIRECTION_ENGINE_SKIP_CHOP:true}
+    strict-gate: ${QUANT_DIRECTION_ENGINE_STRICT_GATE:false}
+    prefer-maker-entry: ${QUANT_DIRECTION_ENGINE_PREFER_MAKER_ENTRY:true}
+    require-setup: ${QUANT_DIRECTION_ENGINE_REQUIRE_SETUP:false}
+  direction-audit:
+    enabled: ${QUANT_DIRECTION_AUDIT_ENABLED:true}
+  news:
+    enabled: ${QUANT_NEWS_ENABLED:true}
+    refresh-ms: ${QUANT_NEWS_REFRESH_MS:300000}
+    rss-feeds: ${QUANT_NEWS_RSS_FEEDS:https://www.coindesk.com/arc/outboundfeeds/rss/}
+    # Scheduled FOMC decisions, 14:00 America/New_York. Additional UTC releases can be configured here.
+    # https://www.federalreserve.gov/newsevents/pressreleases/monetary20240809a.htm
+    macro-events: ${QUANT_NEWS_MACRO_EVENTS:2026-12-09T19:00:00Z,2027-01-27T19:00:00Z}
+    cryptopanic-plan: ${QUANT_CRYPTOPANIC_PLAN:developer}
+    cryptopanic-api-key: ${QUANT_CRYPTOPANIC_API_KEY:}
+    finnhub-api-key: ${QUANT_FINNHUB_API_KEY:}
   system:
     fx-rate:
       base: USD
@@ -72,6 +93,8 @@ quant:
     min-risk-reward-ratio: 1.5
     allow-add-position: false
   agent:
+    auto-reflection:
+      enabled: ${QUANT_AGENT_AUTO_REFLECTION_ENABLED:true}
     enabled: false
     mode: MANUAL_CONFIRM
     scan-interval-seconds: 300
@@ -336,12 +359,14 @@ quant:
   single-symbol:
     # Percent points. Agent overrides take precedence over the matching instrument, then defaults.
     exit-defaults:
-      r-pct: "0.40"
-      tp1-r: "1"
-      tp2-r: "2"
-      tp3-r: "3"
+      r-pct: "1.00"
+      tp1-r: "1.5"
+      tp2-r: "2.5"
+      tp3-r: "4.0"
       tp1-pct: "30"
-      tp2-pct: "30"
+      tp2-pct: "35"
+      stage1-lock-r: "0"
+      stage2-lock-r: "1.0"
       fee-pct: "0.05"
       slip-pct: "0.05"
       liquidation-buffer-pct: "0.10"

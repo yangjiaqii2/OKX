@@ -19,6 +19,86 @@ import static org.mockito.Mockito.*;
 
 class ExitPolicyResolverTest {
     @Test
+    void resolvesSwingDefaultsAndAcceptsAiStopsUpToFourAndAHalfPercent() {
+        var resolver = new ExitPolicyResolver();
+        var agent = fixed("ETH-USDT-SWAP");
+        var policy = resolver.resolve(agent, agent.getActiveSymbol());
+        assertThat(policy.rPct()).isEqualByComparingTo("1.00");
+        assertThat(policy.tp1R()).isEqualByComparingTo("1.5");
+        assertThat(policy.tp2R()).isEqualByComparingTo("2.5");
+        assertThat(policy.tp3R()).isEqualByComparingTo("4.0");
+        assertThat(policy.tp1Pct()).isEqualByComparingTo("30");
+        assertThat(policy.tp2Pct()).isEqualByComparingTo("35");
+        assertThat(policy.stage1LockR()).isEqualByComparingTo("0");
+        assertThat(policy.stage2LockR()).isEqualByComparingTo("1.0");
+
+        var fields = ExitPolicy.JSON.createObjectNode().put("tp1R", 1).put("tp2R", 1.8).put("tp3R", 2.8)
+                .put("tp1Pct", 40).put("tp2Pct", 35).put("stage1LockR", 0).put("stage2LockR", 0.55);
+        for (String valid : List.of("1.5", "2.01", "3.5", "4.5")) {
+            fields.put("rPct", valid);
+            var entry = ExitPolicyResolver.forTrade(agent, policy, fields);
+            assertThat(entry.policy()).as(entry.reason()).isNotNull();
+            assertThat(entry.policy().rPct()).isEqualByComparingTo(valid);
+        }
+        for (String narrow : List.of("0.3", "0.8")) {
+            fields.put("rPct", narrow);
+            assertThat(ExitPolicyResolver.forTrade(agent, policy, fields).policy().rPct()).isEqualByComparingTo("1.5");
+        }
+        for (String invalid : List.of("0.29", "4.51")) {
+            fields.put("rPct", invalid);
+            assertThat(ExitPolicyResolver.forTrade(agent, policy, fields).policy()).isNull();
+        }
+    }
+
+    @Test
+    void volatilityStopRoundsAndClampsTheFloorAndPreservesManualRisk() {
+        var resolver = new ExitPolicyResolver();
+        var agent = fixed("ETH-USDT-SWAP");
+        var policy = resolver.resolve(agent, agent.getActiveSymbol()).withRiskPct(new BigDecimal("0.8"));
+        assertThat(ExitPolicyResolver.adaptVolatilityStop(agent, policy, .001))
+                .isEqualTo(policy.withRiskPct(new BigDecimal("1.50")));
+        assertThat(ExitPolicyResolver.adaptVolatilityStop(agent, policy, .008125))
+                .isEqualTo(policy.withRiskPct(new BigDecimal("2.03")));
+        assertThat(ExitPolicyResolver.adaptVolatilityStop(agent, policy, .05))
+                .isEqualTo(policy.withRiskPct(new BigDecimal("4.50")));
+        var wider = policy.withRiskPct(new BigDecimal("3.0"));
+        assertThat(ExitPolicyResolver.adaptVolatilityStop(agent, wider, .008)).isSameAs(wider);
+        for (double invalid : new double[]{0, -.01, Double.NaN, Double.POSITIVE_INFINITY}) {
+            assertThat(ExitPolicyResolver.adaptVolatilityStop(agent, policy, invalid)).isSameAs(policy);
+        }
+        assertThat(ExitPolicyResolver.adaptVolatilityStop(agent, null, .02)).isNull();
+        resolver.setOverrides(agent, agent.getActiveSymbol(), Map.of("rPct", "0.8"));
+        assertThat(ExitPolicyResolver.adaptVolatilityStop(agent, policy, .02)).isSameAs(policy);
+    }
+
+    @Test
+    void fastRangeLadderPreservesRiskCostsAndIndividualManualFields() {
+        var resolver = new ExitPolicyResolver();
+        var agent = fixed("ETH-USDT-SWAP");
+        var base = resolver.resolve(agent, agent.getActiveSymbol()).withRiskPct(new BigDecimal("1.75"));
+        var expected = base.withLadder(new BigDecimal("0.9"), new BigDecimal("1.5"), new BigDecimal("1.8"),
+                BigDecimal.valueOf(50), BigDecimal.valueOf(40), base.stage1LockR(), new BigDecimal("0.50"));
+        assertThat(ExitPolicyResolver.adaptRangeReversionTargets(agent, base, true)).isEqualTo(expected);
+        assertThat(ExitPolicyResolver.adaptRangeReversionTargets(agent, base, false)).isSameAs(base);
+        assertThat(ExitPolicyResolver.adaptRangeReversionTargets(agent, null, true)).isNull();
+
+        resolver.setOverrides(agent, agent.getActiveSymbol(), Map.of("tp1R", "1.1", "tp3R", "3.2",
+                "tp2Pct", "25", "stage2LockR", "0.8"));
+        var manual = resolver.resolve(agent, agent.getActiveSymbol());
+        var mixed = ExitPolicyResolver.adaptRangeReversionTargets(agent, manual, true);
+        assertThat(mixed).isEqualTo(manual.withLadder(manual.tp1R(), expected.tp2R(), manual.tp3R(),
+                expected.tp1Pct(), manual.tp2Pct(), manual.stage1LockR(), manual.stage2LockR()));
+        resolver.setOverrides(agent, agent.getActiveSymbol(), Map.of("tp2R", "1.4", "tp1Pct", "55"));
+        var generated = ExitPolicy.JSON.valueToTree(base.withLadder(expected.tp1R(), expected.tp2R(),
+                expected.tp3R(), expected.stage1LockR(), expected.stage2LockR()));
+        manual = ExitPolicyResolver.forTrade(agent, base, generated).policy();
+        assertThat(manual.tp2R()).isEqualByComparingTo("1.4");
+        assertThat(ExitPolicyResolver.adaptRangeReversionTargets(agent, manual, true))
+                .isEqualTo(manual.withLadder(expected.tp1R(), manual.tp2R(), expected.tp3R(),
+                        manual.tp1Pct(), expected.tp2Pct(), manual.stage1LockR(), expected.stage2LockR()));
+    }
+
+    @Test
     void bindsDeploymentOverridesForFullInstrumentIds() {
         var source = new MapConfigurationPropertySource(Map.of(
                 "quant.single-symbol.exit-defaults.tp1-pct", "27",
@@ -34,7 +114,9 @@ class ExitPolicyResolverTest {
     void reportQueriesOnlyAuthenticatedOwner() {
         var agents = mock(TradingAgentRepository.class);
         var service = new TradingAgentService(agents, null, null, null, ExitPolicy.JSON);
-        when(agents.findByUserNameOrderByUpdatedAtDesc("alice")).thenReturn(List.of(fixed("ETH-USDT-SWAP")));
+        var agent = fixed("ETH-USDT-SWAP");
+        new ExitPolicyResolver().setLegacyRisk(agent, agent.getActiveSymbol(), new BigDecimal("0.40"));
+        when(agents.findByUserNameOrderByUpdatedAtDesc("alice")).thenReturn(List.of(agent));
         var report = AuthUserContext.callAs("alice", service::exitCostReportForCurrentUser);
         assertThat(report.filteredAgents()).isOne();
         assertThatThrownBy(() -> AuthUserContext.callAs(null, service::exitCostReportForCurrentUser))

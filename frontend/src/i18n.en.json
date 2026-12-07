@@ -1,6 +1,8 @@
 {
-  "单笔可承受亏损上限 (%)": "Maximum loss per trade (%)",
-  "固定合约自动开仓时，按 Agent 当前净值的此比例计算单笔风险预算。": "Automatic fixed-contract entries use this percentage of current agent equity as the per-trade risk budget.",
+  "手动": "Manual",
+  "手动复盘": "Manual reflection",
+  "自动复盘·AI": "Auto reflection · AI",
+  "自动复盘·规则": "Auto reflection · Rules",
   "分档成交与成本": "Exit executions and costs",
   "初始止损": "Initial stop",
   "初始名义仓位 (USDT)": "Initial notional (USDT)",
@@ -96,6 +98,7 @@
   "保护单已提交": "Protection Order Submitted",
   "保护单状态": "Protection Status",
   "保证金": "Margin",
+  "张": "contracts",
   "保证金模式": "Margin Mode",
   "本次投入保证金 USDT": "Order Margin (USDT)",
   "笔": " orders",
@@ -958,7 +961,6 @@
   "杠杆上限 (≤100x)": "Max leverage (≤100x)",
   "若合约不足目标倍数则自动向下取最大可用倍数": "Steps down automatically to the contract's max leverage if lower",
   "最大持仓 (≤3)": "Max positions (≤3)",
-  "单笔止损 % (≤5%)": "Max single loss % (≤5%)",
   "综合分门槛": "Min total score",
   "最终排名分门槛": "Min final rank score",
   "币种白名单（可选，逗号分隔）": "Symbol whitelist (optional, comma-separated)",
@@ -1111,5 +1113,13 @@
   "有 {count} 笔已平仓交易等待净盈亏对账。": "{count} closed trades are awaiting net P&L reconciliation.",
   "Agent 已启动，将按固定合约评估开仓条件": "Agent started. It will evaluate entries for its assigned contract.",
   "暂无开仓记录。启动约 1 分钟后开始评估开仓条件。": "No entries yet. The agent starts evaluating entry conditions about one minute after startup.",
-  "启动约 1 分钟后评估 · 平仓后重新评估": "Evaluate after about one minute and reassess after each close"
+  "启动约 1 分钟后评估 · 平仓后重新评估": "Evaluate after about one minute and reassess after each close",
+  "运行时间": "Uptime",
+  "{days}天 {hours}小时 {minutes}分": "{days}d {hours}h {minutes}m",
+  "{hours}小时 {minutes}分": "{hours}h {minutes}m",
+  "{minutes}分 {seconds}秒": "{minutes}m {seconds}s",
+  "点击放大": "Click to expand",
+  "移动指针或左右滑动查看每根 K 线的数据。": "Hover or swipe horizontally to inspect each candle.",
+  "图示区间涨跌幅": "Change over the displayed period",
+  "K线加载中": "Loading candles"
 }

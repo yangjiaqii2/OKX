@@ -1,0 +1,121 @@
+package com.example.quant.agent.platform;
+
+import com.example.quant.account.PositionSnapshotService;
+import com.example.quant.config.SingleSymbolProperties;
+import com.example.quant.config.TradingMode;
+import com.example.quant.crypto.OkxRestClient;
+import com.example.quant.okxtrade.OkxInstrumentRules;
+import com.example.quant.okxtrade.OkxInstrumentRulesProvider;
+import com.example.quant.okxtrade.OkxOrderGateway;
+import com.example.quant.okxtrade.OkxPositionModeProvider;
+import com.example.quant.realtime.state.InMemoryMarketStateStore;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.math.BigDecimal;
+import java.time.Instant;
+import java.util.List;
+import java.util.Optional;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.*;
+
+class SingleSymbolCloseReflectionTest {
+    @ParameterizedTest
+    @CsvSource({"PAPER,false,false,2,'',0", "DEMO,false,false,2,'',0", "LIVE,false,false,2,'',0",
+            "DEMO,true,false,2,'',0", "PAPER,false,true,2,'',0", "LIVE,true,true,2,'',0",
+            "DEMO,false,false,-1,'',600", "DEMO,false,false,-1,-1,600",
+            "DEMO,false,false,-1,-1/-1,3600", "DEMO,false,false,-1,-1/0/-1,600"})
+    void reflectionFollowsSettlementCommit(String mode, boolean archived, boolean rollback,
+                                          int pnl, String priorPnls, int lossCooldownSeconds) {
+        var agents = mock(TradingAgentRepository.class);
+        var runs = mock(AgentRunRepository.class);
+        var trades = mock(SingleSymbolTradeRecordRepository.class);
+        var rest = mock(OkxRestClient.class);
+        var gateway = mock(OkxOrderGateway.class);
+        var rules = mock(OkxInstrumentRulesProvider.class);
+        var mapper = new ObjectMapper();
+        var engine = new SingleSymbolRealtimeTradingEngine(agents, runs, new InMemoryMarketStateStore(), gateway,
+                rules, mock(OkxPositionModeProvider.class), mock(PositionSnapshotService.class), rest,
+                new SingleSymbolProperties(), null, mapper, new ExitPolicyResolver());
+        var reflection = mock(AutoCloseReflectionService.class);
+        engine.autoReflection = reflection;
+        var tx = new TransactionTemplate(new DataSourceTransactionManager(new DriverManagerDataSource("jdbc:h2:mem:reflection_tx")));
+        engine.configureProtection(null, null, tx);
+        engine.configureAiAndLedger(null, trades);
+        var agent = new TradingAgentEntity();
+        String symbol = "BTC-USDT-SWAP";
+        Instant opened = Instant.now().minusSeconds(600);
+        agent.setId(3L);
+        agent.setUserName("alice");
+        agent.setMode(TradingAgentMode.SINGLE_SYMBOL);
+        agent.setActiveSymbol(symbol);
+        agent.setActiveOrderId("ord1");
+        agent.setActiveEntryPrice(BigDecimal.TEN);
+        agent.setActiveContractSize(BigDecimal.ONE);
+        agent.setActivePositionSide("long");
+        agent.setRunMode(mode.equals("PAPER") ? TradingAgentRunMode.PAPER : TradingAgentRunMode.AUTO);
+        var row = new SingleSymbolTradeRecordEntity();
+        row.setId(11L);
+        row.setAgentId(3L);
+        row.setUserName("alice");
+        row.setSymbol(symbol);
+        row.setDirection("LONG");
+        row.setOrderId("ord1");
+        row.setOpenedAt(opened);
+        row.setStatus("OPEN");
+        // Legacy DEMO rows resolve the active exchange mode. LIVE rows carry their entry mode.
+        if (mode.equals("LIVE")) row.setExchangeMode(mode);
+        if (archived) {
+            agent.setArchivedAt(Instant.now());
+            agent.setArchivedExchangeMode(mode);
+        }
+        when(agents.findById(3L)).thenReturn(Optional.of(agent));
+        when(trades.findFirstByAgentIdAndStatusOrderByOpenedAtDesc(3L, "OPEN")).thenReturn(Optional.of(row));
+        if (pnl < 0) agent.setAllocatedBudgetUsdt(BigDecimal.TEN);
+        if (!priorPnls.isEmpty()) {
+            var history = List.of(priorPnls.split("/")).stream().map(value -> {
+                var closed = new SingleSymbolTradeRecordEntity();
+                closed.setRealizedPnlUsdt(new BigDecimal(value));
+                return closed;
+            }).toList();
+            when(trades.findTop6ByAgentIdAndStatusOrderByClosedAtDesc(3L, "CLOSED")).thenReturn(history);
+        }
+        if (mode.equals("PAPER")) {
+            var ticker = mapper.createObjectNode();
+            ticker.putArray("data").addObject().put("last", "12");
+            when(rest.publicGet(startsWith("/api/v5/market/ticker"))).thenReturn(ticker);
+            when(rules.rules(symbol)).thenReturn(new OkxInstrumentRules(symbol, BigDecimal.ONE, "BTC", BigDecimal.ONE,
+                    BigDecimal.ONE, BigDecimal.ONE, 10));
+        } else {
+            when(rest.tradingMode()).thenReturn(TradingMode.valueOf(mode));
+            var entry = mapper.createObjectNode();
+            entry.put("code", "0").putArray("data").addObject().put("instId", symbol).put("ordId", "ord1")
+                    .put("side", "buy").put("cTime", opened.toEpochMilli()).put("fillTime", opened.toEpochMilli());
+            when(gateway.queryOrder(any())).thenReturn(entry);
+            var history = mapper.createObjectNode();
+            history.put("code", "0").putArray("data").addObject().put("instId", symbol).put("mgnMode", "isolated")
+                    .put("posSide", "long").put("type", "2").put("closeTotalPos", "1").put("closeAvgPx", "12")
+                    .put("realizedPnl", Integer.toString(pnl)).put("fee", "-0.1").put("cTime", opened.toEpochMilli())
+                    .put("uTime", opened.plusSeconds(500).toEpochMilli());
+            when(rest.privateGet(startsWith("/api/v5/account/positions-history"))).thenReturn(history);
+        }
+        tx.executeWithoutResult(status -> {
+            if (archived) engine.settleArchivedTrade(agent);
+            else engine.processAgent(3L, false);
+            assertThat(row.getStatus()).isEqualTo("CLOSED");
+            verify(trades).save(row);
+            verifyNoInteractions(reflection);
+            if (rollback) status.setRollbackOnly();
+        });
+        if (rollback) verifyNoInteractions(reflection);
+        else verify(reflection).submit(eq(agent), eq(row), contains("平仓"), eq(mode));
+        if (lossCooldownSeconds > 0) {
+            assertThat(agent.getNextTradeAt()).isEqualTo(agent.getLastRunAt().plusSeconds(lossCooldownSeconds));
+            if (lossCooldownSeconds == 3600) assertThat(agent.getLastSummary()).contains("连续亏损 3 笔，自动冷却 60 分钟并减半仓位");
+        }
+    }
+}

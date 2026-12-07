@@ -42,6 +42,20 @@ public class AgentMemoryEntity {
     @Column(name = "updated_at", nullable = false)
     private Instant updatedAt;
 
+    @Column(nullable = false, length = 32)
+    private String source = "MANUAL";
+    @Column(name = "trade_mode", length = 16)
+    private String tradeMode;
+    @Column(name = "source_trade_id")
+    private Long sourceTradeId;
+
+    public String getSource() { return source; }
+    public void setSource(String source) { this.source = source; }
+    public String getTradeMode() { return tradeMode; }
+    public void setTradeMode(String tradeMode) { this.tradeMode = tradeMode; }
+    public Long getSourceTradeId() { return sourceTradeId; }
+    public void setSourceTradeId(Long sourceTradeId) { this.sourceTradeId = sourceTradeId; }
+
     public Long getId() { return id; }
     public void setId(Long id) { this.id = id; }
     public Long getAgentId() { return agentId; }

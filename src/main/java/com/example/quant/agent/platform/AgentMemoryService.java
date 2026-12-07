@@ -6,37 +6,45 @@ import com.example.quant.ai.LlmRuntimeConfig;
 import com.example.quant.ai.UserLlmProfileService;
 import com.example.quant.auth.AuthUserContext;
 import com.fasterxml.jackson.databind.JsonNode;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 @Service
 public class AgentMemoryService {
+    private static final Logger log = LoggerFactory.getLogger(AgentMemoryService.class);
     private static final int MAX_MEMORIES_PER_AGENT = 50;
-    private static final int MAX_PROMPT_MEMORIES = 8;
+    private static final int MAX_PROMPT_REFLECTIONS = 5;
+    private static final Duration REGIME_TTL = Duration.ofHours(72);
     private static final Set<String> VALID_TYPES = Set.of("LESSON", "USER_RULE", "SYMBOL_NOTE", "MARKET_REGIME");
 
     private final AgentMemoryRepository memoryRepository;
     private final AgentRunRepository runRepository;
-    private final TradingAgentService agentService;
+    private final TradingAgentRepository agents;
     private final UserLlmProfileService llmProfileService;
     private final AiAnalysisService aiAnalysisService;
 
     public AgentMemoryService(
             AgentMemoryRepository memoryRepository,
             AgentRunRepository runRepository,
-            TradingAgentService agentService,
+            TradingAgentRepository agents,
             UserLlmProfileService llmProfileService,
             AiAnalysisService aiAnalysisService
     ) {
         this.memoryRepository = memoryRepository;
         this.runRepository = runRepository;
-        this.agentService = agentService;
+        this.agents = agents;
         this.llmProfileService = llmProfileService;
         this.aiAnalysisService = aiAnalysisService;
     }
@@ -49,7 +57,7 @@ public class AgentMemoryService {
     @Transactional(readOnly = true)
     public List<AgentMemoryView> listForUser(String username, Long agentId) {
         String owner = normalizeUsername(username);
-        agentService.requireOwned(owner, agentId);
+        requireActiveOwner(agentId, owner);
         return memoryRepository.findByAgentIdAndUserNameOrderByPinnedDescUpdatedAtDesc(agentId, owner).stream()
                 .map(AgentMemoryView::from)
                 .toList();
@@ -62,18 +70,49 @@ public class AgentMemoryService {
 
     @Transactional
     public AgentMemoryView addForUser(String username, Long agentId, SaveAgentMemoryRequest request) {
+        return addManual(username, agentId, request, "MANUAL");
+    }
+
+    private AgentMemoryView addManual(String username, Long agentId, SaveAgentMemoryRequest request, String source) {
         if (request == null || request.content() == null || request.content().trim().isEmpty()) {
             throw new IllegalArgumentException("记忆内容不能为空");
         }
         String owner = normalizeUsername(username);
-        agentService.requireOwned(owner, agentId);
-        List<AgentMemoryEntity> existing = memoryRepository.findByAgentIdAndUserNameOrderByPinnedDescUpdatedAtDesc(agentId, owner);
-        if (existing.size() >= MAX_MEMORIES_PER_AGENT) {
+        lockActiveOwner(agentId, owner);
+        if (memoryRepository.countByAgentId(agentId) >= MAX_MEMORIES_PER_AGENT) {
             throw new IllegalArgumentException("单个 Agent 最多保留 " + MAX_MEMORIES_PER_AGENT + " 条记忆，请先清理旧条目");
         }
+        return save(owner, agentId, request, source, null, null);
+    }
+
+    @Transactional
+    public Optional<AgentMemoryView> recordAutoReflection(String owner, Long agentId, Long sourceTradeId,
+            String tradeMode, String source, String type, String symbol, String content) {
+        // Archived agents can still receive a final confirmed settlement.
+        if (agents.lockMemoryOwner(agentId, owner).isEmpty()) return Optional.empty();
+        if (sourceTradeId != null && memoryRepository.existsByAgentIdAndSourceTradeId(agentId, sourceTradeId)) {
+            return Optional.empty();
+        }
+        if (memoryRepository.countByAgentId(agentId) >= MAX_MEMORIES_PER_AGENT) {
+            var oldest = memoryRepository.findFirstByAgentIdAndPinnedFalseOrderByCreatedAtAscIdAsc(agentId);
+            if (oldest.isEmpty()) {
+                log.warn("Skipping close reflection: all memories pinned agentId={} tradeId={}", agentId, sourceTradeId);
+                return Optional.empty();
+            }
+            memoryRepository.delete(oldest.get());
+        }
+        return Optional.of(save(owner, agentId, new SaveAgentMemoryRequest(type, symbol, content, false),
+                source, tradeMode, sourceTradeId));
+    }
+
+    private AgentMemoryView save(String owner, Long agentId, SaveAgentMemoryRequest request,
+                                 String source, String tradeMode, Long sourceTradeId) {
         Instant now = Instant.now();
         AgentMemoryEntity entity = new AgentMemoryEntity();
         entity.setAgentId(agentId);
+        entity.setSource(source);
+        entity.setTradeMode(tradeMode);
+        entity.setSourceTradeId(sourceTradeId);
         entity.setUserName(owner);
         entity.setMemoryType(normalizeType(request.memoryType()));
         entity.setInstId(normalizeInstId(request.instId()));
@@ -88,7 +127,7 @@ public class AgentMemoryService {
     @Transactional
     public AgentMemoryView togglePinForCurrentUser(Long agentId, Long memoryId) {
         String owner = currentUsername();
-        agentService.requireOwned(owner, agentId);
+        lockActiveOwner(agentId, owner);
         AgentMemoryEntity entity = memoryRepository.findByIdAndAgentIdAndUserName(memoryId, agentId, owner)
                 .orElseThrow(() -> new IllegalArgumentException("记忆条目不存在"));
         entity.setPinned(!entity.isPinned());
@@ -99,7 +138,7 @@ public class AgentMemoryService {
     @Transactional
     public void deleteForCurrentUser(Long agentId, Long memoryId) {
         String owner = currentUsername();
-        agentService.requireOwned(owner, agentId);
+        lockActiveOwner(agentId, owner);
         AgentMemoryEntity entity = memoryRepository.findByIdAndAgentIdAndUserName(memoryId, agentId, owner)
                 .orElseThrow(() -> new IllegalArgumentException("记忆条目不存在"));
         memoryRepository.delete(entity);
@@ -108,14 +147,24 @@ public class AgentMemoryService {
     @Transactional(readOnly = true)
     public String buildMemoryContext(Long agentId, String username) {
         List<AgentMemoryEntity> memories = memoryRepository
-                .findByAgentIdAndUserNameAndEnabledTrueOrderByPinnedDescUpdatedAtDesc(agentId, normalizeUsername(username));
+                .findByAgentIdAndUserNameAndEnabledTrueOrderByPinnedDescUpdatedAtDescIdDesc(agentId, normalizeUsername(username));
         if (memories.isEmpty()) {
             return "";
         }
+        Instant cutoff = Instant.now().minus(REGIME_TTL);
+        var recentReflections = memories.stream()
+                .filter(m -> !"MANUAL".equalsIgnoreCase(m.getSource()))
+                .filter(m -> !"MARKET_REGIME".equals(m.getMemoryType()) || !m.getCreatedAt().isBefore(cutoff))
+                .sorted(Comparator.comparing(AgentMemoryEntity::getCreatedAt)
+                        .thenComparing(AgentMemoryEntity::getId).reversed())
+                .limit(MAX_PROMPT_REFLECTIONS)
+                .collect(Collectors.toSet());
+        // Preserve pinned-first display order after selecting reflections by creation time.
         return memories.stream()
-                .limit(MAX_PROMPT_MEMORIES)
+                .filter(m -> "MANUAL".equalsIgnoreCase(m.getSource()) || recentReflections.contains(m))
                 .map(m -> "- [" + m.getMemoryType()
                         + (m.getInstId() != null ? " / " + m.getInstId() : "")
+                        + (m.getTradeMode() != null ? " / " + m.getTradeMode() : "")
                         + (m.isPinned() ? " / 置顶" : "") + "] " + m.getContent())
                 .collect(Collectors.joining("\n"));
     }
@@ -132,7 +181,7 @@ public class AgentMemoryService {
                 .map(r -> r.getCreatedAt() + " " + r.getDecision() + " (" + r.getSummaryReason() + ")")
                 .collect(Collectors.joining("; "));
         String symbolMemories = memoryRepository
-                .findByAgentIdAndUserNameAndEnabledTrueOrderByPinnedDescUpdatedAtDesc(agentId, owner).stream()
+                .findByAgentIdAndUserNameAndEnabledTrueOrderByPinnedDescUpdatedAtDescIdDesc(agentId, owner).stream()
                 .filter(m -> symbol != null && symbol.equalsIgnoreCase(m.getInstId()))
                 .limit(3)
                 .map(AgentMemoryEntity::getContent)
@@ -148,15 +197,15 @@ public class AgentMemoryService {
      * Async/on-demand Reflection Sub-Agent: reads recent decision runs and distills
      * 1-3 concrete, reusable lessons into AgentMemory using the user's BYOK LLM.
      */
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public List<AgentMemoryView> reflectNowForCurrentUser(Long agentId) {
         return reflectNowForUser(currentUsername(), agentId);
     }
 
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public List<AgentMemoryView> reflectNowForUser(String username, Long agentId) {
         String owner = normalizeUsername(username);
-        TradingAgentEntity agent = agentService.requireOwned(owner, agentId);
+        TradingAgentEntity agent = requireActiveOwner(agentId, owner);
         LlmRuntimeConfig runtime = llmProfileService.resolveRuntimeConfig(owner, agent.getLlmProfileId())
                 .orElseThrow(() -> new IllegalArgumentException("请先配置个人大模型 API Key（BYOK）后再运行复盘反思"));
 
@@ -194,11 +243,21 @@ public class AgentMemoryService {
                 if (content.isEmpty()) continue;
                 String type = item.path("memoryType").asText("LESSON");
                 String instId = item.path("instId").asText("");
-                created.add(addForUser(owner, agentId, new SaveAgentMemoryRequest(type, instId, content, false)));
+                created.add(addManual(owner, agentId, new SaveAgentMemoryRequest(type, instId, content, false), "MANUAL_REFLECT"));
                 count++;
             }
         }
         return created;
+    }
+
+    private TradingAgentEntity requireActiveOwner(Long agentId, String owner) {
+        return agents.findByIdAndUserName(agentId, owner)
+                .orElseThrow(() -> new IllegalArgumentException("交易 Agent 不存在"));
+    }
+
+    private void lockActiveOwner(Long agentId, String owner) {
+        agents.lockMemoryOwner(agentId, owner).filter(agent -> agent.getArchivedAt() == null)
+                .orElseThrow(() -> new IllegalArgumentException("交易 Agent 不存在"));
     }
 
     private static String normalizeType(String raw) {

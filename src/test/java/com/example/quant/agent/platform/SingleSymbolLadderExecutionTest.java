@@ -264,10 +264,41 @@ class SingleSymbolLadderExecutionTest {
     }
     private void arm() { for (int i=0;i<5;i++) tick("100","100"); }
     private void restart() { service = new SingleSymbolLadderExecution(records,repository,exchange); }
-    private void tick(String size,String mark) {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"50,100.44,100.45,100.60", "75,100.29,100.30,100.40"})
+    void calibratedEarlyTriggerAndFirstTargetUseTheExchangeGrid(int leverage, String before, String trigger, String tp1) {
+        var base = new ExitPolicyResolver().resolve(null, SYMBOL).withRiskPct(n("0.6"));
+        trade.setInitialStopPrice(n("99.40"));
+        trade.setSlPrice(n("99.40"));
+        trade.setLeverage(leverage);
+        trade.setExitPolicyJson(ExitPolicyResolver.calibrate(null, base, leverage).toJson());
+        arm();
+        assertThat(trade.getTpPrice()).isEqualByComparingTo(tp1);
+        tick("100", before);
+        assertThat(new BigDecimal(exchange.live("S").path("slTriggerPx").asText())).isEqualByComparingTo("99.40");
+        tick("100", trigger);
+        assertThat(new BigDecimal(exchange.live("S").path("slTriggerPx").asText())).isEqualByComparingTo("100.20");
+        assertThat(trade.getProtectionStage()).isZero();
+        tick("100", tp1);
+        assertThat(trade.getProtectionStage()).isEqualTo(1);
+    }
+
+    @Test void exchangeStopAmendsToYellowLightAndNeverLoosensWhenWarningClears() {
+        arm();
+        tick("100", "99.8", n("99.45"));
+        assertThat(exchange.live("S").path("slTriggerPx").asText()).isEqualTo("99.45");
+        assertThat(trade.getInitialStopPrice()).isEqualByComparingTo("99");
+        tick("100", "99.8");
+        assertThat(trade.getConfirmedStopPrice()).isEqualByComparingTo("99.45");
+        tick("100", "100.5", n("100.31"));
+        assertThat(exchange.live("S").path("slTriggerPx").asText()).isEqualTo("100.31");
+    }
+
+    private void tick(String size,String mark) { tick(size, mark, null); }
+    private void tick(String size,String mark, BigDecimal yellowStop) {
         var pos = new PositionSummary(SYMBOL,"net",size,n("100"),null,null,null,"isolated",null,null,null,null,
                 "OKX_DEMO","MANAGED","",n(mark),null);
-        service.reconcile(trade,pos,entry,rules,exchange.pending());
+        service.reconcile(trade,pos,entry,rules,exchange.pending(), yellowStop);
     }
     private SingleSymbolProtectionService.ExitResult retire() {
         return service.retire(trade,entry,exchange.pending());

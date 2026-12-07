@@ -11,6 +11,12 @@ spring:
     enabled: true
 
 quant:
+  okx:
+    reconcile-missing-delay-ms: 0
+  news:
+    enabled: false
+  direction-audit:
+    enabled: false
   system:
     fx-rate:
       enabled: false

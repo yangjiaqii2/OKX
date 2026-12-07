@@ -11,7 +11,6 @@ public enum TradingAgentTemplate {
             5,
             65,
             65,
-            new BigDecimal("1.2"),
             new BigDecimal("3.5"),
             TradingAgentDirection.BOTH,
             """
@@ -32,7 +31,6 @@ public enum TradingAgentTemplate {
             8,
             60,
             62,
-            new BigDecimal("1.5"),
             new BigDecimal("4.5"),
             TradingAgentDirection.BOTH,
             """
@@ -53,7 +51,6 @@ public enum TradingAgentTemplate {
             3,
             72,
             70,
-            new BigDecimal("1.0"),
             new BigDecimal("2.5"),
             TradingAgentDirection.BOTH,
             """
@@ -74,7 +71,6 @@ public enum TradingAgentTemplate {
             5,
             60,
             60,
-            new BigDecimal("1.5"),
             new BigDecimal("4.0"),
             TradingAgentDirection.BOTH,
             """
@@ -94,7 +90,6 @@ public enum TradingAgentTemplate {
     private final int defaultMaxLeverage;
     private final int defaultMinTotalScore;
     private final int defaultMinFinalRankScore;
-    private final BigDecimal defaultMaxSingleLossPct;
     private final BigDecimal defaultMaxDailyLossPct;
     private final TradingAgentDirection defaultDirection;
     private final String defaultSystemPrompt;
@@ -107,7 +102,6 @@ public enum TradingAgentTemplate {
             int defaultMaxLeverage,
             int defaultMinTotalScore,
             int defaultMinFinalRankScore,
-            BigDecimal defaultMaxSingleLossPct,
             BigDecimal defaultMaxDailyLossPct,
             TradingAgentDirection defaultDirection,
             String defaultSystemPrompt
@@ -119,7 +113,6 @@ public enum TradingAgentTemplate {
         this.defaultMaxLeverage = defaultMaxLeverage;
         this.defaultMinTotalScore = defaultMinTotalScore;
         this.defaultMinFinalRankScore = defaultMinFinalRankScore;
-        this.defaultMaxSingleLossPct = defaultMaxSingleLossPct;
         this.defaultMaxDailyLossPct = defaultMaxDailyLossPct;
         this.defaultDirection = defaultDirection;
         this.defaultSystemPrompt = defaultSystemPrompt;
@@ -151,10 +144,6 @@ public enum TradingAgentTemplate {
 
     public int defaultMinFinalRankScore() {
         return defaultMinFinalRankScore;
-    }
-
-    public BigDecimal defaultMaxSingleLossPct() {
-        return defaultMaxSingleLossPct;
     }
 
     public BigDecimal defaultMaxDailyLossPct() {

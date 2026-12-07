@@ -123,14 +123,7 @@ public class RiskController {
                 .orElse(agentProperties != null ? agentProperties.risk().maxLeverage() : 10);
 
         BigDecimal maxLossAmount = null;
-        if (!runningAgents.isEmpty()) {
-            maxLossAmount = runningAgents.stream()
-                    .map(a -> a.getAllocatedBudgetUsdt()
-                            .multiply(a.getMaxSingleLossPct())
-                            .divide(BigDecimal.valueOf(100), 2, RoundingMode.HALF_UP))
-                    .max(BigDecimal::compareTo)
-                    .orElse(null);
-        } else if (equity != null && equity.signum() > 0 && agentProperties != null) {
+        if (equity != null && equity.signum() > 0 && agentProperties != null) {
             maxLossAmount = equity
                     .multiply(agentProperties.risk().singleTradeRiskPercent())
                     .divide(BigDecimal.valueOf(100), 2, RoundingMode.HALF_UP);

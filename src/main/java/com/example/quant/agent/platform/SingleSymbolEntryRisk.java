@@ -17,11 +17,48 @@ import static com.example.quant.agent.platform.SingleSymbolLiveEntry.EntryRiskEx
 final class SingleSymbolEntryRisk {
     private static final BigDecimal ONE = BigDecimal.ONE;
 
+    private static final BigDecimal MARGIN_BUFFER_FACTOR = new BigDecimal("0.90");
+
     record Plan(BigDecimal entry, BigDecimal stop, BigDecimal firstTarget, BigDecimal maxContracts,
                 boolean longSide, ExitPolicy policy, BigDecimal suggestedPct) {}
 
+    // LiveEntry requotes and replans synchronously on each retry. Bind only this agent's
+    // new order, without resizing a pending intent.
+    private static final ThreadLocal<EntrySizing> ACTIVE_ENTRY = new ThreadLocal<>();
+
+    static final class EntrySizing implements AutoCloseable {
+        private final TradingAgentEntity agent;
+        private final double multiplier;
+        private final EntrySizing previous;
+
+        private EntrySizing(TradingAgentEntity agent, double multiplier) {
+            this.agent = agent;
+            this.multiplier = multiplier;
+            this.previous = ACTIVE_ENTRY.get();
+        }
+
+        @Override public void close() {
+            if (previous == null) ACTIVE_ENTRY.remove();
+            else ACTIVE_ENTRY.set(previous);
+        }
+    }
+
+    static EntrySizing forEntry(TradingAgentEntity agent, double multiplier) {
+        var sizing = new EntrySizing(agent, multiplier);
+        ACTIVE_ENTRY.set(sizing);
+        return sizing;
+    }
+
     static Plan plan(TradingAgentEntity agent, String symbol, String side, BigDecimal entry,
-                     OkxInstrumentRules rules, ExitPolicy policy, BigDecimal reference, BigDecimal suggestedStop) {
+                     OkxInstrumentRules rules, ExitPolicy policy, BigDecimal reference, BigDecimal suggestedStop, int leverage) {
+        var sizing = ACTIVE_ENTRY.get();
+        double multiplier = sizing != null && sizing.agent == agent ? sizing.multiplier : 1.0;
+        return plan(agent, symbol, side, entry, rules, policy, reference, suggestedStop, leverage, multiplier);
+    }
+
+    static Plan plan(TradingAgentEntity agent, String symbol, String side, BigDecimal entry,
+                     OkxInstrumentRules rules, ExitPolicy policy, BigDecimal reference, BigDecimal suggestedStop,
+                     int leverage, double riskMultiplier) {
         if (entry == null || entry.signum() <= 0 || rules.tickSize().signum() <= 0
                 || !symbol.equals(rules.instId()) || !symbol.equals(rules.contractValueCurrency() + "-USDT-SWAP")
                 || !("long".equals(side) || "short".equals(side))) {
@@ -56,38 +93,41 @@ final class SingleSymbolEntryRisk {
         if (stop.signum() <= 0 || distance.signum() <= 0 || distance.compareTo(entry) >= 0) {
             throw new EntryRiskException("ENTRY_STOP_GRID: 成本和价格步长下没有有效的初始止损");
         }
+        BigDecimal effectivePct = distance.movePointRight(2).divide(entry, java.math.MathContext.DECIMAL128);
+        policy = ExitPolicyResolver.calibrate(agent, policy.withRiskPct(effectivePct), leverage);
         BigDecimal targetMove = distance.multiply(policy.tp1R());
-        BigDecimal tp = tick(longSide ? entry.add(targetMove) : entry.subtract(targetMove), rules.tickSize(), longSide);
-        BigDecimal gridMove = longSide ? tp.subtract(entry) : entry.subtract(tp);
-        if (targetMove.compareTo(costMove) <= 0 || tp.signum() <= 0 || gridMove.compareTo(costMove) <= 0) {
-            throw new EntryRiskException("ENTRY_TP1_COST: 第一档止盈扣除往返成本后没有正收益");
-        }
+        BigDecimal tp;
         try {
-            ExitLadder.targets(entry, distance, longSide, policy, rules);
+            tp = ExitLadder.targets(entry, distance, longSide, policy, rules).tp1();
         } catch (IllegalArgumentException invalidTargets) {
             throw new EntryRiskException("ENTRY_TARGET_GRID: " + invalidTargets.getMessage());
         }
-        BigDecimal lossPct = agent.getMaxSingleLossPct();
-        if (lossPct == null || lossPct.signum() <= 0 || lossPct.compareTo(BigDecimal.valueOf(100)) > 0
-                || agent.currentEquityUsdt().signum() <= 0) {
-            throw new EntryRiskException("ENTRY_LOSS_BUDGET: Agent 净值或单笔风险比例无效");
+        if (targetMove.compareTo(costMove) <= 0 || tp.subtract(entry).abs().compareTo(costMove) <= 0) {
+            throw new EntryRiskException("ENTRY_TP1_COST: 第一档止盈扣除往返成本后没有正收益");
         }
-        BigDecimal budget = agent.currentEquityUsdt().multiply(lossPct.movePointLeft(2));
-        // The same exchange-valid stop drives order size, liquidation clearance and attached protection.
-        BigDecimal lossPerContract = rules.contractValue().multiply(distance.add(costMove));
-        BigDecimal maxContracts = rules.floorToLot(budget.divide(lossPerContract, 24, RoundingMode.DOWN));
+        BigDecimal equity = agent.currentEquityUsdt();
+        if (equity.signum() <= 0 || leverage <= 0 || !Double.isFinite(riskMultiplier)) {
+            throw new EntryRiskException("ENTRY_SIZING_INVALID: Agent 净值、杠杆或风险倍率无效");
+        }
+        BigDecimal multiplier = BigDecimal.valueOf(Math.max(0.1, Math.min(1.0, riskMultiplier)));
+        BigDecimal maxNotional = equity.multiply(BigDecimal.valueOf(leverage)).multiply(MARGIN_BUFFER_FACTOR)
+                .multiply(multiplier);
+        BigDecimal contractNotional = entry.multiply(rules.contractValue());
+        BigDecimal maxContracts = rules.floorToLot(maxNotional.divide(contractNotional, 24, RoundingMode.DOWN));
         if (maxContracts.compareTo(rules.minSize()) < 0) {
-            throw new EntryRiskException("ENTRY_RISK_MIN_SIZE: 最小张数已超过单笔亏损预算");
+            throw new EntryRiskException("ENTRY_RISK_MIN_SIZE: 可用保证金与风险倍率折算后不足最小张数");
         }
-        BigDecimal effectivePct = distance.movePointRight(2).divide(entry, java.math.MathContext.DECIMAL128);
-        return new Plan(entry, stop, tp, maxContracts, longSide, policy.withRiskPct(effectivePct), suggestedPct);
+        return new Plan(entry, stop, tp, maxContracts, longSide, policy, suggestedPct);
     }
 
     private static BigDecimal tick(BigDecimal value, BigDecimal tick, boolean roundUp) {
         return value.divide(tick, 0, roundUp ? RoundingMode.CEILING : RoundingMode.FLOOR).multiply(tick);
     }
 
-    record Book(BigDecimal entry, BigDecimal contracts, long timestamp) {
+    record Book(BigDecimal entry, BigDecimal contracts, long timestamp, BigDecimal makerPrice) {
+        Book(BigDecimal entry, BigDecimal contracts, long timestamp) {
+            this(entry, contracts, timestamp, entry);
+        }
         void requireFresh() { requireFreshTimestamp(timestamp, "ENTRY_BOOK_STALE"); }
     }
 
@@ -122,7 +162,17 @@ final class SingleSymbolEntryRisk {
             previous = price;
         }
         if (best == null) throw new EntryRiskException("ENTRY_BOOK_UNKNOWN: 当前方向没有可成交报价");
-        var book = new Book(best, depth, row.path("ts").asLong(0));
+        BigDecimal makerPrice = best;
+        JsonNode passiveSide = row.path(longSide ? "bids" : "asks");
+        if (passiveSide.isArray() && !passiveSide.isEmpty()) {
+            try {
+                BigDecimal passiveBest = new BigDecimal(passiveSide.get(0).path(0).asText(""));
+                if (passiveBest.signum() > 0) makerPrice = passiveBest;
+            } catch (NumberFormatException ignored) {
+                // fallback to best
+            }
+        }
+        var book = new Book(best, depth, row.path("ts").asLong(0), makerPrice);
         book.requireFresh();
         return book;
     }

@@ -26,12 +26,25 @@ export function PositionSnapshotTable({ positions, closing = false, closeDisable
           const key = positionKey(position);
           const unmanaged = position.ownership === 'UNMANAGED';
           return (
-            <details key={key} className={unmanaged ? 'rounded-lg bg-down-soft px-3 py-2' : 'border-t border-line py-2'} open={unmanaged}>
+            <details
+              key={key}
+              className={unmanaged
+                ? 'rounded-[18px] border border-down/30 bg-down-soft p-3.5'
+                : 'rounded-[18px] border border-line bg-raised p-3.5 shadow-[0_2px_10px_rgba(19,38,27,0.03)]'}
+              open
+            >
               <summary className="flex cursor-pointer list-none items-center justify-between gap-3">
-                <span className="font-semibold">{String(position.instId ?? '-')}</span>
-                <span className="tabular-nums font-medium" style={{ color: pnlColor(position.unrealizedPnl) }}>{formatUSDT(position.unrealizedPnl)}</span>
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className="truncate text-[14px] font-semibold text-ink">{String(position.instId ?? '-')}</span>
+                  <span className="shrink-0 rounded-full bg-sunken px-2 py-0.5 text-[11px] font-medium text-muted">
+                    {formatSide(positionDirection(position))} · {formatLeverage(position.leverage)}
+                  </span>
+                </div>
+                <span className="shrink-0 text-[14px] font-semibold tabular-nums" style={{ color: pnlColor(position.unrealizedPnl) }}>
+                  {formatUSDT(position.unrealizedPnl)}
+                </span>
               </summary>
-              <dl className="mt-2 grid grid-cols-2 gap-2 text-[13px]">
+              <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-2.5 rounded-[14px] bg-canvas p-3 text-[12px]">
                 <Fact label={t('方向')} value={formatSide(positionDirection(position))} />
                 <Fact label={t('模式')} value={`${formatSide(position.marginMode)} ${formatLeverage(position.leverage)}`} />
                 <Fact label={t('数量')} value={formatNumber(position.size)} />

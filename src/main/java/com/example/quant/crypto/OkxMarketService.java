@@ -45,7 +45,12 @@ public class OkxMarketService {
         return confirmedCandles(root);
     }
 
-    public synchronized List<ContractCandle> historicalCandlesBefore(String instId, String bar, Instant before) {
+    public List<ContractCandle> historicalCandlesBefore(String instId, String bar, Instant before) {
+        return historicalCandlesBefore(instId, bar, before, null);
+    }
+
+    public synchronized List<ContractCandle> historicalCandlesBefore(String instId, String bar, Instant before,
+                                                                      Duration timeout) {
         long waitNanos = HISTORY_REQUEST_SPACING_NANOS - (System.nanoTime() - lastHistoryRequestNanos);
         if (waitNanos > 0) {
             try {
@@ -57,10 +62,11 @@ public class OkxMarketService {
         }
         lastHistoryRequestNanos = System.nanoTime();
         try {
-            JsonNode root = okxRestClient.publicGet("/api/v5/market/history-candles?instId="
+            String path = "/api/v5/market/history-candles?instId="
                     + OkxRestClient.encode(instId)
                     + "&bar=" + OkxRestClient.encode(normalizeBar(bar))
-                    + "&limit=100&after=" + before.toEpochMilli());
+                    + "&limit=100&after=" + before.toEpochMilli();
+            JsonNode root = timeout == null ? okxRestClient.publicGet(path) : okxRestClient.publicGet(path, timeout);
             return confirmedCandles(root);
         } catch (IllegalStateException ex) {
             if (ex.getMessage() != null && (ex.getMessage().equals("OKX HTTP 429")

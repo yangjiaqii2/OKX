@@ -68,17 +68,20 @@ export function RuntimeStatusBar() {
   }, []);
 
   return (
-    <div className="relative flex items-center gap-3">
+    <div className="relative flex items-center gap-1.5 sm:gap-3">
       <span className={cn('hidden items-center gap-2 text-[13px] font-medium md:inline-flex', needsAttention ? 'text-warning' : 'text-muted')}>
         <i className={cn('size-1.5 rounded-full', needsAttention ? 'bg-warning' : healthy ? 'bg-up' : 'bg-current')} />
         {summary}
       </span>
-      <span className={cn('text-[13px] font-medium', status.tradingMode === 'LIVE' ? 'text-down' : 'text-muted')}>
+      <span className={cn(
+        'whitespace-nowrap rounded-full px-2.5 py-0.5 text-[11px] font-semibold sm:bg-transparent sm:px-0 sm:py-0 sm:text-[13px] sm:font-medium',
+        status.tradingMode === 'LIVE' ? 'bg-down-soft text-down' : 'bg-sunken text-muted',
+      )}>
         {modeLabel(status.tradingMode)}
       </span>
       <button
         type="button"
-        className="relative grid size-8 place-items-center rounded-lg text-muted hover:bg-sunken hover:text-ink"
+        className="relative grid size-8 shrink-0 place-items-center rounded-lg text-muted hover:bg-sunken hover:text-ink"
         aria-label={t('运行状态')}
         aria-expanded={open}
         onClick={() => setOpen((value) => !value)}
@@ -89,7 +92,7 @@ export function RuntimeStatusBar() {
       {open ? (
         <>
           <button type="button" className="fixed inset-0 z-30 cursor-default" aria-label={t('关闭')} onClick={() => setOpen(false)} />
-          <div id="runtime-status-detail" className="absolute right-0 top-10 z-40 w-[320px] max-w-[calc(100vw-32px)] rounded-xl bg-raised p-4 text-left shadow-[0_1px_1px_rgba(16,20,28,0.05),0_16px_40px_rgba(16,20,28,0.12)]">
+          <div id="runtime-status-detail" className="fixed right-3 top-14 z-40 w-[320px] max-w-[calc(100vw-24px)] rounded-xl bg-raised p-4 text-left shadow-[0_1px_1px_rgba(16,20,28,0.05),0_16px_40px_rgba(16,20,28,0.12)] sm:absolute sm:right-0 sm:top-10">
             <p className="mb-2 text-sm font-semibold">{t('运行状态')}</p>
             <div className="space-y-1.5">
               <RuntimeItem label="REST" value={status.okxRest} />

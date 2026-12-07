@@ -116,7 +116,7 @@ class TradingAgentPlatformTest {
 
     @Test
     void restartingAnUnboundFixedAgentReacquiresItsOwnSymbolOrReportsConflict() {
-        var fixed = agentService.saveForUser("alice", fixedAgentRisk(null, null));
+        var fixed = agentService.saveForUser("alice", fixedAgentRequest());
         var entity = agents.get(0);
         entity.setRunMode(TradingAgentRunMode.PAPER);
         entity.setActiveSymbol(null);
@@ -129,34 +129,10 @@ class TradingAgentPlatformTest {
         assertThat(restarted.status()).isEqualTo("RUNNING");
     }
 
-    private SaveTradingAgentRequest fixedAgentRisk(Long id, String pct) {
-        return new SaveTradingAgentRequest(id, "ETH", null, "AUTO", null, new BigDecimal("70000"),
-                1, 100, null, null, pct == null ? null : new BigDecimal(pct), null, "BOTH", null,
+    private SaveTradingAgentRequest fixedAgentRequest() {
+        return new SaveTradingAgentRequest(null, "ETH", null, "AUTO", null, new BigDecimal("70000"),
+                1, 100, null, null, null, "BOTH", null,
                 null, null, true, 1, "ETH-USDT-SWAP", null, null);
-    }
-
-    @Test
-    void fixedAgentCanSetLossOnCreateAndEditAndOlderClientsPreserveIt() {
-        var first = agentService.saveForUser("alice", fixedAgentRisk(null, "50"));
-        assertThat(first.maxSingleLossPct()).isEqualByComparingTo("50");
-        assertThat(agentService.saveForUser("alice", fixedAgentRisk(first.id(), null)).maxSingleLossPct())
-                .isEqualByComparingTo("50");
-        assertThat(agentService.saveForUser("alice", fixedAgentRisk(first.id(), "10.125")).maxSingleLossPct())
-                .isEqualByComparingTo("10.125");
-        var other = agentService.saveForUser("alice", fixedAgentRisk(null, null));
-        assertThat(other.maxSingleLossPct()).isEqualByComparingTo("1.5");
-    }
-
-    @Test
-    void fixedAgentValidatesLossRangeAndStoredPrecision() {
-        for (String pct : List.of("0", "0.199", "100.001", "1.2345")) {
-            assertThatThrownBy(() -> agentService.saveForUser("alice", fixedAgentRisk(null, pct)))
-                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("单笔可承受亏损上限");
-        }
-        for (String pct : List.of("0.2000", "100")) {
-            assertThat(agentService.saveForUser("alice", fixedAgentRisk(null, pct)).maxSingleLossPct())
-                    .isEqualByComparingTo(pct);
-        }
     }
 
     @Test
@@ -164,13 +140,12 @@ class TradingAgentPlatformTest {
         TradingAgentView created = agentService.saveForUser("alice", new SaveTradingAgentRequest(
                 null, "HighRiskAttempt", "CUSTOM", "PAPER", null,
                 new BigDecimal("200"), 10, 150, 60, 60,
-                new BigDecimal("10.0"), new BigDecimal("25.0"),
+                new BigDecimal("25.0"),
                 "BOTH", "", "", "test prompt"
         ));
 
         assertThat(created.maxLeverage()).isEqualTo(TradingAgentService.PLATFORM_HARD_MAX_LEVERAGE);
         assertThat(created.maxOpenPositions()).isEqualTo(TradingAgentService.PLATFORM_HARD_MAX_POSITIONS);
-        assertThat(created.maxSingleLossPct()).isEqualByComparingTo(TradingAgentService.PLATFORM_HARD_MAX_SINGLE_LOSS_PCT);
         assertThat(created.maxDailyLossPct()).isEqualByComparingTo(TradingAgentService.PLATFORM_HARD_MAX_DAILY_LOSS_PCT);
 
         when(llmProfileService.resolveRuntimeConfig("alice", null)).thenReturn(Optional.empty());
@@ -199,13 +174,13 @@ class TradingAgentPlatformTest {
         TradingAgentView a1 = agentService.saveForUser("alice", new SaveTradingAgentRequest(
                 null, "Trend-1", "TREND_BALANCED", "PAPER", null,
                 new BigDecimal("100"), 2, 5, 60, 60,
-                new BigDecimal("1.2"), new BigDecimal("3.0"),
+                new BigDecimal("3.0"),
                 "BOTH", "", "", ""
         ));
         TradingAgentView a2 = agentService.saveForUser("alice", new SaveTradingAgentRequest(
                 null, "Trend-2", "TREND_BALANCED", "PAPER", null,
                 new BigDecimal("100"), 2, 5, 60, 60,
-                new BigDecimal("1.2"), new BigDecimal("3.0"),
+                new BigDecimal("3.0"),
                 "BOTH", "", "", ""
         ));
         agentService.startForUser("alice", a1.id());
@@ -246,7 +221,7 @@ class TradingAgentPlatformTest {
         TradingAgentView agent = agentService.saveForUser("alice", new SaveTradingAgentRequest(
                 null, "ToolAgent", "TREND_BALANCED", "PAPER", null,
                 new BigDecimal("100"), 2, 5, 60, 60,
-                new BigDecimal("1.2"), new BigDecimal("3.0"),
+                new BigDecimal("3.0"),
                 "BOTH", "", "", "", true
         ));
         agentService.startForUser("alice", agent.id());

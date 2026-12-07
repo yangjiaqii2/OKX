@@ -124,8 +124,7 @@ public class ContractTradePlanBuilder {
 
     public record AgentPlanOverrides(
             int maxLeverage,
-            int minTotalScore,
-            BigDecimal maxSingleLossPct
+            int minTotalScore
     ) {
     }
 
@@ -609,10 +608,6 @@ public class ContractTradePlanBuilder {
         int effectiveMinTotalScore = overrides != null && overrides.minTotalScore() > 0
                 ? overrides.minTotalScore()
                 : agentProperties.score().minTotalScore();
-        BigDecimal effectiveSingleRiskPct = overrides != null && overrides.maxSingleLossPct() != null
-                && overrides.maxSingleLossPct().signum() > 0
-                ? overrides.maxSingleLossPct()
-                : agentProperties.risk().singleTradeRiskPercent();
         return new ContractRiskRequest(
                 defaults.emergencyStop(),
                 marketDataAt != null,
@@ -636,7 +631,7 @@ public class ContractTradePlanBuilder {
                 defaults.maxStopLossDistanceRate(),
                 plan.signalScore(),
                 effectiveMinTotalScore,
-                percentRate(effectiveSingleRiskPct)
+                percentRate(agentProperties.risk().singleTradeRiskPercent())
         );
     }
 

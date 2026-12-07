@@ -218,7 +218,7 @@ function AdminAgentPlatformSection({ onEmergencyTriggered }: { onEmergencyTrigge
         </div>
       </div>
 
-      <div className="mt-4 grid grid-cols-3 gap-4 rounded-[16px] bg-canvas p-3.5 text-[13px]">
+      <div className="mt-4 grid grid-cols-1 gap-3 rounded-[16px] bg-canvas p-3.5 text-[13px] sm:grid-cols-3 sm:gap-4">
         <div>
           <div className="text-[11px] text-muted">{t('平台总 Agent')}</div>
           <div className="mt-0.5 font-semibold text-ink">{overview.totalAgents}</div>

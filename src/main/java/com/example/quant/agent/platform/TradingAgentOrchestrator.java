@@ -430,8 +430,7 @@ public class TradingAgentOrchestrator {
             steps.add(new AgentRunStep(stepNo++, "RISK_GATE", "PASSED",
                     "通过硬风控校验（预算 " + agent.getAllocatedBudgetUsdt().stripTrailingZeros().toPlainString()
                             + " USDT / 杠杆 ≤ " + agent.getMaxLeverage()
-                            + "x / 单笔止损 ≤ " + agent.getMaxSingleLossPct().stripTrailingZeros().toPlainString()
-                            + "% / 币种排他锁已获取）",
+                            + "x / 币种排他锁已获取）",
                     elapsedMs(gateStart)));
 
             // Step 4: Execution Mode Routing
@@ -446,7 +445,7 @@ public class TradingAgentOrchestrator {
             } else if (agent.getRunMode() == TradingAgentRunMode.MANUAL_CONFIRM) {
                 ContractCandidate candidateForPlan = chosen;
                 var planOverrides = new com.example.quant.tradeplan.ContractTradePlanBuilder.AgentPlanOverrides(
-                        agent.getMaxLeverage(), agent.getMinTotalScore(), agent.getMaxSingleLossPct());
+                        agent.getMaxLeverage(), agent.getMinTotalScore());
                 TradePlan plan = AuthUserContext.callAs(agent.getUserName(),
                         () -> tradePlanService.createAgentContractPlan(candidateForPlan, planOverrides));
                 if (plan == null || plan.action() == com.example.quant.tradeplan.TradePlanType.WATCH) {
@@ -480,7 +479,7 @@ public class TradingAgentOrchestrator {
                 } else {
                     ContractCandidate candidateForPlan = chosen;
                     var planOverrides = new com.example.quant.tradeplan.ContractTradePlanBuilder.AgentPlanOverrides(
-                            agent.getMaxLeverage(), agent.getMinTotalScore(), agent.getMaxSingleLossPct());
+                            agent.getMaxLeverage(), agent.getMinTotalScore());
                     BigDecimal perTradeMargin = agent.getAllocatedBudgetUsdt()
                             .divide(BigDecimal.valueOf(Math.max(1, agent.getMaxOpenPositions())), 2, RoundingMode.DOWN)
                             .max(BigDecimal.ONE);
@@ -516,7 +515,7 @@ public class TradingAgentOrchestrator {
                                 createdOrderRef[0] = pending;
                                 return orderConfirmService.confirmAgentAuto(
                                         pending.id(), perTradeMargin, agent.getMaxLeverage(),
-                                        agent.getMaxSingleLossPct(), agent.getMaxDailyLossPct());
+                                        null, agent.getMaxDailyLossPct());
                             } catch (RuntimeException ex) {
                                 if (reservation != null && budgetService != null) {
                                     budgetService.release(reservation.reservationId(), "AGENT_ORDER_CREATE_FAILED");

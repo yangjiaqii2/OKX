@@ -1,6 +1,7 @@
+import { AgentKlineChart, type AgentCandlePayload } from '../components/AgentKlineChart';
 import { FixedContractExitAudit, type FixedTradeAudit } from '../components/FixedContractExitAudit';
 import { BookOpen, Bot, Check, Clock, Pause, Pin, Play, Plus, ShieldCheck, Sliders, Sparkles, Terminal, Trash2, X, Zap } from 'lucide-react';
-import { FormEvent, useEffect, useState } from 'react';
+import { createContext, type FormEvent, type ReactNode, useContext, useEffect, useState } from 'react';
 import { useNotify } from 'react-admin';
 import { Link, useSearchParams } from 'react-router-dom';
 import { quantApi, type ExitOverrides } from '../api/quantApi';
@@ -24,7 +25,6 @@ type AgentTemplate = {
   defaultMaxLeverage: number;
   defaultMinTotalScore: number;
   defaultMinFinalRankScore: number;
-  defaultMaxSingleLossPct: number;
   defaultMaxDailyLossPct: number;
   defaultDirection: 'BOTH' | 'LONG_ONLY' | 'SHORT_ONLY';
   defaultSystemPrompt: string;
@@ -42,7 +42,6 @@ type TradingAgent = {
   maxLeverage: number;
   minTotalScore: number;
   minFinalRankScore: number;
-  maxSingleLossPct: number;
   maxDailyLossPct: number;
   entryDirection: 'FOLLOW' | 'REVERSE';
   directionPreference: 'BOTH' | 'LONG_ONLY' | 'SHORT_ONLY';
@@ -69,6 +68,7 @@ type TradingAgent = {
   nextTradeAt?: string | null;
   activePositionSide?: string | null;
   activeEntryPrice?: number | null;
+  activeContractSize?: number | null;
   activeMarginUsdt?: number | null;
 };
 
@@ -103,32 +103,24 @@ type LlmProfileOption = {
   active: boolean;
 };
 
+const memorySourceLabels: Record<string, string> = {
+  MANUAL: '手动',
+  MANUAL_REFLECT: '手动复盘',
+  AUTO_CLOSE_AI: '自动复盘·AI',
+  AUTO_CLOSE_RULE: '自动复盘·规则',
+};
+
 type AgentMemory = {
   id: number;
   agentId: number;
   memoryType: string;
+  source?: string | null;
+  tradeMode?: string | null;
   instId?: string | null;
   content: string;
   pinned: boolean;
   enabled: boolean;
   updatedAt: string;
-};
-
-type AgentCandle = {
-  ts: number;
-  o: number;
-  h: number;
-  l: number;
-  c: number;
-  v: number;
-};
-
-type AgentCandlePayload = {
-  symbol: string;
-  lastPrice?: number | null;
-  changePct?: number | null;
-  unrealizedPnl?: number | null;
-  candles: AgentCandle[];
 };
 
 const protectionLabels: Record<string, string> = {
@@ -193,7 +185,6 @@ type AgentFormState = {
   runMode: 'PAPER' | 'MANUAL_CONFIRM' | 'AUTO';
   allocatedBudgetUsdt: string;
   maxLeverage: string;
-  maxSingleLossPct: string;
   entryDirection: 'FOLLOW' | 'REVERSE';
   directionPreference: 'BOTH' | 'LONG_ONLY' | 'SHORT_ONLY';
 };
@@ -207,7 +198,6 @@ function defaultSingleSymbolForm(): AgentFormState {
     runMode: 'AUTO',
     allocatedBudgetUsdt: '50',
     maxLeverage: '20',
-    maxSingleLossPct: '1.5',
     entryDirection: 'FOLLOW',
     directionPreference: 'BOTH',
   };
@@ -234,7 +224,7 @@ export function AgentsPage() {
   const [selectedTradeAgent, setSelectedTradeAgent] = useState<TradingAgent | null>(null);
   const [tradeRecords, setTradeRecords] = useState<AgentTradeRecord[]>([]);
   const [loadingTrades, setLoadingTrades] = useState(false);
-  const [candlesByAgent, setCandlesByAgent] = useState<Record<number, AgentCandlePayload>>({});
+  const [candlesByAgent, setCandlesByAgent] = useState<Record<number, AgentCandlePayload & { openTrade?: AgentTradeRecord }>>({});
   const [reflecting, setReflecting] = useState(false);
   const [newMemory, setNewMemory] = useState({ memoryType: 'USER_RULE', instId: '', content: '', pinned: true });
   const [deleteTarget, setDeleteTarget] = useState<TradingAgent | null>(null);
@@ -379,8 +369,17 @@ export function AgentsPage() {
     const entries = await Promise.all(
       list.map(async (a) => {
         try {
-          const data = (await quantApi.agentCandles(a.id, 60)) as AgentCandlePayload;
-          return [a.id, data] as const;
+          const [data, trades] = await Promise.all([
+            quantApi.agentCandles(a.id, 60) as Promise<AgentCandlePayload>,
+            a.activePositionSide
+              ? (quantApi.agentTrades(a.id, 1) as Promise<AgentTradeRecord[]>).catch(() => [])
+              : [],
+          ]);
+          const openTrade = trades.find((trade) =>
+            trade.status === 'OPEN' && trade.symbol === data.symbol &&
+            trade.direction.toUpperCase() === a.activePositionSide?.toUpperCase(),
+          );
+          return [a.id, { ...data, openTrade }] as const;
         } catch {
           return null;
         }
@@ -442,7 +441,6 @@ export function AgentsPage() {
       runMode: agent.runMode,
       allocatedBudgetUsdt: String(agent.allocatedBudgetUsdt),
       maxLeverage: String(agent.maxLeverage),
-      maxSingleLossPct: String(agent.maxSingleLossPct),
       entryDirection: agent.entryDirection ?? 'FOLLOW',
       directionPreference: agent.directionPreference,
     });
@@ -463,7 +461,6 @@ export function AgentsPage() {
         allocatedBudgetUsdt: Number(form.allocatedBudgetUsdt),
         maxOpenPositions: 1,
         maxLeverage: Number(form.maxLeverage),
-        maxSingleLossPct: Number(form.maxSingleLossPct),
         entryDirection: form.entryDirection,
         directionPreference: form.directionPreference,
         evalIntervalMinutes: 1,
@@ -547,9 +544,9 @@ export function AgentsPage() {
         subtitle={t('共享全市场量化扫描与硬风控底座；每个 Agent 使用你自己的大模型 API 与独立策略边界，每轮思考与拦截原因全程可追溯。')}
         onRefresh={() => void loadAll()}
         actions={
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {wsStatus.state ? (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-line-strong bg-raised px-3 py-1 text-[12px] text-muted">
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-line-strong bg-raised px-2.5 py-1 text-[11px] text-muted sm:px-3 sm:text-[12px]">
                 <span className={cn('size-1.5 rounded-full', wsStatus.state === 'READY' ? 'bg-up' : 'bg-faint')} />
                 {t('私有 WS')}: {wsStatus.state}
               </span>
@@ -566,7 +563,7 @@ export function AgentsPage() {
       />
 
       {/* Agent Cards Grid */}
-      <div className="mt-6 grid gap-5 lg:grid-cols-2">
+      <AgentCardGrid running={agents.some((agent) => agent.status === 'RUNNING')}>
         {agents.length === 0 ? (
           <div className="col-span-full rounded-[24px] border border-line bg-raised p-10 text-center">
             <div className="mx-auto grid size-12 place-items-center rounded-full bg-accent-soft text-accent-ink">
@@ -585,21 +582,22 @@ export function AgentsPage() {
           agents.map((agent) => (
             <div
               key={agent.id}
-              className="flex flex-col justify-between rounded-[24px] border border-line bg-raised p-6 shadow-[0_6px_24px_rgba(19,38,27,0.04)]"
+              className="flex flex-col justify-between rounded-[20px] border border-line bg-raised p-4 shadow-[0_6px_24px_rgba(19,38,27,0.04)] sm:rounded-[24px] sm:p-6"
             >
               <div>
                 <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0">
+                  <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2">
-                      <h3 className="truncate font-serif text-[22px] font-medium leading-7 text-ink">
+                      <h3 className="truncate font-serif text-[19px] font-medium leading-6 text-ink sm:text-[22px] sm:leading-7">
                         {agent.name}
                       </h3>
-                      <span className="rounded-full bg-sunken px-2 py-0.5 text-[11px] font-medium text-muted">
+                      <span className="shrink-0 rounded-full bg-sunken px-2 py-0.5 text-[11px] font-medium text-muted">
                         v{agent.versionNo}
                       </span>
                     </div>
-                    <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5 sm:gap-2">
                       <StatusBadge status={agent.status} />
+                      <AgentUptime status={agent.status} startedAt={agent.startedAt} />
                       <span className="rounded-full border border-line-strong px-2.5 py-0.5 text-[11px] font-semibold text-ink">
                         {agent.runMode === 'PAPER'
                           ? t('PAPER · 模拟观察')
@@ -615,6 +613,8 @@ export function AgentsPage() {
                       {agent.activePositionSide ? (
                         <span className="rounded-full bg-sunken px-2.5 py-0.5 text-[11px] font-semibold text-ink">
                           {t('持仓中')} · {agent.activePositionSide.toUpperCase()}
+                          {agent.activeContractSize != null && ` · ${agent.activeContractSize} ${t('张')}`}
+                          {agent.activeMarginUsdt != null && ` · ${t('保证金')} ${agent.activeMarginUsdt} USDT`}
                         </span>
                       ) : null}
                     </div>
@@ -622,21 +622,29 @@ export function AgentsPage() {
                 </div>
 
                 <div className="mt-4">
-                  <MiniKlineChart payload={candlesByAgent[agent.id]} symbol={agent.activeSymbol || agent.symbolWhitelist || '—'} />
+                  <AgentKlineChart
+                    payload={candlesByAgent[agent.id]}
+                    symbol={agent.activeSymbol || agent.symbolWhitelist || '—'}
+                    entryPrice={agent.activePositionSide ? agent.activeEntryPrice : null}
+                    trade={agent.activePositionSide?.toUpperCase() === candlesByAgent[agent.id]?.openTrade?.direction.toUpperCase()
+                      ? candlesByAgent[agent.id]?.openTrade : undefined}
+                  />
                 </div>
 
-                <div className="mt-4 grid grid-cols-2 gap-3 rounded-[18px] bg-canvas p-3.5 text-[12px] sm:grid-cols-5">
-                  <Metric label={t('固定保证金')} value={`${agent.allocatedBudgetUsdt} USDT`} />
+                <div className="mt-3.5 grid grid-cols-2 gap-x-4 gap-y-3 rounded-[16px] bg-canvas p-3.5 text-[12px] sm:mt-4 sm:grid-cols-5 sm:gap-3 sm:rounded-[18px]">
                   <Metric
-                    label={t('现有可用保证金')}
-                    value={`${(Number(agent.currentEquityUsdt ?? agent.allocatedBudgetUsdt) + Number(candlesByAgent[agent.id]?.unrealizedPnl ?? 0)).toFixed(2)} USDT`}
-                  />
-                  <Metric
+                    className="col-span-2 border-b border-line pb-2.5 sm:order-3 sm:col-span-1 sm:border-b-0 sm:pb-0"
                     label={t('累计 / 浮动盈亏')}
                     value={`${Number(agent.cumulativeRealizedPnlUsdt ?? 0) >= 0 ? '+' : ''}${Number(agent.cumulativeRealizedPnlUsdt ?? 0).toFixed(2)} / ${Number(candlesByAgent[agent.id]?.unrealizedPnl ?? 0) >= 0 ? '+' : ''}${Number(candlesByAgent[agent.id]?.unrealizedPnl ?? 0).toFixed(2)}`}
                   />
-                  <Metric label={t('杠杆 / 止盈止损')} value={`${agent.maxLeverage}x · ${agent.mode === 'SINGLE_SYMBOL' && agent.runMode === 'AUTO' ? t('三档止盈') : 'AI'}`} />
-                  <Metric label={t('手续费')} value={`${Number(agent.cumulativeFeeUsdt ?? 0).toFixed(2)} USDT`} />
+                  <Metric className="sm:order-1" label={t('固定保证金')} value={`${agent.allocatedBudgetUsdt} USDT`} />
+                  <Metric
+                    className="sm:order-2"
+                    label={t('现有可用保证金')}
+                    value={`${(Number(agent.currentEquityUsdt ?? agent.allocatedBudgetUsdt) + Number(candlesByAgent[agent.id]?.unrealizedPnl ?? 0)).toFixed(2)} USDT`}
+                  />
+                  <Metric className="sm:order-4" label={t('杠杆 / 止盈止损')} value={`${agent.maxLeverage}x · ${agent.mode === 'SINGLE_SYMBOL' && agent.runMode === 'AUTO' ? t('三档止盈') : 'AI'}`} />
+                  <Metric className="sm:order-5" label={t('手续费')} value={`${Number(agent.cumulativeFeeUsdt ?? 0).toFixed(2)} USDT`} />
                 </div>
 
                 {agent.status === 'ERROR_STOPPED' || agent.lastErrorCode === 'SYMBOL_DELISTED_OR_RESTRICTED' ? (
@@ -657,68 +665,82 @@ export function AgentsPage() {
                 ) : null}
               </div>
 
-              <div className="mt-5 flex flex-wrap items-center gap-2 border-t border-line pt-4">
-                <Button
-                  variant={agent.status === 'RUNNING' ? 'ghost' : 'primary'}
-                  size="sm"
-                  disabled={submitting}
-                  onClick={() => void toggleStatus(agent)}
-                >
-                  {agent.status === 'RUNNING' ? <Pause size={13} /> : <Play size={13} />}
-                  {agent.status === 'RUNNING' ? t('暂停') : t('启动')}
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  disabled={runningId === agent.id}
-                  onClick={() => void runNow(agent)}
-                >
-                  <Zap size={13} />
-                  {runningId === agent.id ? t('运行中...') : t('立即试跑')}
-                </Button>
-                <Button variant="ghost" size="sm" onClick={() => void loadRuns(agent)}>
-                  <Terminal size={13} />
-                  {t('决策轨迹')}
-                </Button>
-                <Button variant="ghost" size="sm" onClick={() => void loadMemories(agent)}>
-                  <BookOpen size={13} />
-                  {t('记忆与复盘')}
-                </Button>
-                <Button variant="ghost" size="sm" onClick={() => void loadTrades(agent)}>
-                  <Sliders size={13} />
-                  {t('开仓记录')}
-                </Button>
-                <Button variant="quiet" size="sm" onClick={() => openEdit(agent)}>
-                  {t('编辑')}
-                </Button>
-                <Button
-                  variant="quiet"
-                  size="icon"
-                  className="ml-auto text-muted hover:text-down"
-                  aria-label={t('删除')}
-                  onClick={() => setDeleteTarget(agent)}
-                >
-                  <Trash2 size={14} />
-                </Button>
+              <div className="mt-4 border-t border-line pt-3.5 sm:mt-5 sm:pt-4">
+                {/* Mobile: Clean 2-tier touch layout; Desktop: Single unified row */}
+                <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center">
+                  <div className="flex items-center gap-2 sm:contents">
+                    <Button
+                      variant={agent.status === 'RUNNING' ? 'ghost' : 'primary'}
+                      size="sm"
+                      className="h-9 flex-1 sm:h-8 sm:flex-none"
+                      disabled={submitting}
+                      onClick={() => void toggleStatus(agent)}
+                    >
+                      {agent.status === 'RUNNING' ? <Pause size={13} /> : <Play size={13} />}
+                      {agent.status === 'RUNNING' ? t('暂停') : t('启动')}
+                    </Button>
+                    <Button
+                      variant="quiet"
+                      size="sm"
+                      className="h-9 flex-1 border border-line-strong sm:order-6 sm:h-8 sm:flex-none sm:border-0"
+                      onClick={() => openEdit(agent)}
+                    >
+                      {t('编辑')}
+                    </Button>
+                    <Button
+                      variant="quiet"
+                      size="icon"
+                      className="size-9 shrink-0 text-muted hover:text-down sm:order-7 sm:ml-auto sm:size-8"
+                      aria-label={t('删除')}
+                      onClick={() => setDeleteTarget(agent)}
+                    >
+                      <Trash2 size={14} />
+                    </Button>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2 sm:contents">
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="h-9 justify-center sm:order-2 sm:h-8"
+                      disabled={runningId === agent.id}
+                      onClick={() => void runNow(agent)}
+                    >
+                      <Zap size={13} />
+                      {runningId === agent.id ? t('运行中...') : t('立即试跑')}
+                    </Button>
+                    <Button variant="ghost" size="sm" className="h-9 justify-center sm:order-3 sm:h-8" onClick={() => void loadRuns(agent)}>
+                      <Terminal size={13} />
+                      {t('决策轨迹')}
+                    </Button>
+                    <Button variant="ghost" size="sm" className="h-9 justify-center sm:order-4 sm:h-8" onClick={() => void loadMemories(agent)}>
+                      <BookOpen size={13} />
+                      {t('记忆与复盘')}
+                    </Button>
+                    <Button variant="ghost" size="sm" className="h-9 justify-center sm:order-5 sm:h-8" onClick={() => void loadTrades(agent)}>
+                      <Sliders size={13} />
+                      {t('开仓记录')}
+                    </Button>
+                  </div>
+                </div>
               </div>
             </div>
           ))
         )}
-      </div>
+      </AgentCardGrid>
 
       {/* Agent Memory & Reflection Panel */}
       {selectedMemoryAgent ? (
-        <div className="mt-8 rounded-[24px] border border-line bg-raised p-6">
+        <div className="mt-6 rounded-[20px] border border-line bg-raised p-4 sm:mt-8 sm:rounded-[24px] sm:p-6">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h2 className="font-serif text-[22px] font-medium text-ink">
+              <h2 className="font-serif text-[20px] font-medium text-ink sm:text-[22px]">
                 {selectedMemoryAgent.name} · {t('长期记忆与复盘反思')}
               </h2>
               <p className="mt-1 text-[13px] text-muted">
                 {t('启用的记忆会自动注入该 Agent 每轮决策上下文；可手动添加规则或点击「AI 复盘提炼」总结近期教训。')}
               </p>
             </div>
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-2">
               <Button variant="primary" size="sm" disabled={reflecting} onClick={() => void triggerReflect()}>
                 <Sparkles size={13} />
                 {reflecting ? t('复盘提炼中...') : t('AI 复盘提炼记忆')}
@@ -771,6 +793,8 @@ export function AgentsPage() {
                       <span className={cn('rounded-full px-2 py-0.5', m.pinned ? 'bg-[#D6EE8A] text-[#13261B]' : 'bg-sunken text-muted')}>
                         {m.memoryType}
                       </span>
+                      <span className="rounded-full bg-sunken px-2 py-0.5 text-muted">{t(memorySourceLabels[m.source || 'MANUAL'] ?? m.source ?? '手动')}</span>
+                      {m.tradeMode && <span className="rounded-full bg-sunken px-2 py-0.5 text-ink">{m.tradeMode}</span>}
                       {m.instId ? <span className="text-ink">{m.instId}</span> : null}
                       {m.pinned ? <span className="text-accent-ink">{t('置顶')}</span> : null}
                     </div>
@@ -793,22 +817,22 @@ export function AgentsPage() {
 
       {/* Decision Trace Modal */}
       {selectedTraceAgent ? (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#0B1712]/65 p-4 backdrop-blur-sm">
-          <div className="flex max-h-[85vh] w-full max-w-[880px] flex-col overflow-hidden rounded-[26px] border border-line bg-raised shadow-[0_24px_70px_rgba(0,0,0,0.35)]">
-            <div className="flex items-center justify-between gap-3 border-b border-line px-6 py-4">
-              <div>
-                <h2 className="font-serif text-[22px] font-medium text-ink">
+        <div className="fixed inset-0 z-50 flex items-end justify-center bg-[#0B1712]/65 p-0 backdrop-blur-sm sm:items-center sm:p-4">
+          <div className="flex h-[92dvh] w-full max-w-[880px] flex-col overflow-hidden rounded-t-[22px] border border-line bg-raised shadow-[0_24px_70px_rgba(0,0,0,0.35)] sm:h-auto sm:max-h-[85dvh] sm:rounded-[26px]">
+            <div className="flex items-center justify-between gap-3 border-b border-line px-4 py-3 sm:px-6 sm:py-4">
+              <div className="min-w-0">
+                <h2 className="truncate font-serif text-[18px] font-medium text-ink sm:text-[22px]">
                   {selectedTraceAgent.name} · {t('决策轨迹')}
                 </h2>
                 <p className="mt-0.5 text-[12px] text-muted">
                   {t('展示 AI 方向判定、仓位计算与 OKX 下单执行的完整记录。')}
                 </p>
               </div>
-              <Button variant="ghost" size="sm" onClick={() => setSelectedTraceAgent(null)}>
+              <Button variant="ghost" size="sm" className="shrink-0" onClick={() => setSelectedTraceAgent(null)}>
                 {t('关闭')}
               </Button>
             </div>
-            <div className="flex-1 overflow-y-auto p-6">
+            <div className="min-h-0 flex-1 overflow-y-auto p-4 pb-[calc(16px+env(safe-area-inset-bottom))] sm:p-6">
               {loadingRuns ? (
                 <PanelState loading />
               ) : runs.length === 0 ? (
@@ -862,22 +886,22 @@ export function AgentsPage() {
 
       {/* Agent Trade Records Modal */}
       {selectedTradeAgent ? (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#0B1712]/65 p-4 backdrop-blur-sm">
-          <div className="flex max-h-[85vh] w-full max-w-[920px] flex-col overflow-hidden rounded-[26px] border border-line bg-raised shadow-[0_24px_70px_rgba(0,0,0,0.35)]">
-            <div className="flex items-center justify-between gap-3 border-b border-line px-6 py-4">
-              <div>
-                <h2 className="font-serif text-[22px] font-medium text-ink">
+        <div className="fixed inset-0 z-50 flex items-end justify-center bg-[#0B1712]/65 p-0 backdrop-blur-sm sm:items-center sm:p-4">
+          <div className="flex h-[92dvh] w-full max-w-[920px] flex-col overflow-hidden rounded-t-[22px] border border-line bg-raised shadow-[0_24px_70px_rgba(0,0,0,0.35)] sm:h-auto sm:max-h-[85dvh] sm:rounded-[26px]">
+            <div className="flex items-center justify-between gap-3 border-b border-line px-4 py-3 sm:px-6 sm:py-4">
+              <div className="min-w-0">
+                <h2 className="truncate font-serif text-[18px] font-medium text-ink sm:text-[22px]">
                   {selectedTradeAgent.name} · {t('开仓记录')}
                 </h2>
                 <p className="mt-0.5 text-[12px] text-muted">
                   {t('记录该 Agent 每笔实时开平仓、保证金、AI 止盈止损与已实现盈亏。')}
                 </p>
               </div>
-              <Button variant="ghost" size="sm" onClick={() => setSelectedTradeAgent(null)}>
+              <Button variant="ghost" size="sm" className="shrink-0" onClick={() => setSelectedTradeAgent(null)}>
                 {t('关闭')}
               </Button>
             </div>
-            <div className="flex-1 overflow-y-auto p-6">
+            <div className="min-h-0 flex-1 overflow-y-auto p-4 pb-[calc(16px+env(safe-area-inset-bottom))] sm:p-6">
               {loadingTrades ? (
                 <PanelState loading />
               ) : tradeRecords.length === 0 ? (
@@ -946,20 +970,24 @@ export function AgentsPage() {
 
       {/* High-Craft Editorial Agent Creation / Edit Studio */}
       {editorOpen ? (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#0B140F]/60 p-3 backdrop-blur-sm sm:p-6">
+        <div className="fixed inset-0 z-50 flex items-end justify-center bg-[#0B140F]/60 p-0 backdrop-blur-sm sm:items-center sm:p-6">
           <form
             onSubmit={(event) => void submitForm(event)}
-            className="flex max-h-[92dvh] w-full max-w-[1040px] flex-col overflow-hidden rounded-[30px] border border-line bg-canvas shadow-[0_32px_90px_rgba(8,18,12,0.34)]"
+            className="flex h-[94dvh] w-full max-w-[1040px] flex-col overflow-hidden rounded-t-[24px] border border-line bg-canvas shadow-[0_32px_90px_rgba(8,18,12,0.34)] sm:h-auto sm:max-h-[92dvh] sm:rounded-[30px]"
           >
+            {/* Mobile Sheet Handle */}
+            <div className="flex shrink-0 justify-center bg-raised pt-2 sm:hidden">
+              <div className="h-1 w-10 rounded-full bg-line-strong" />
+            </div>
             {/* Studio Header */}
-            <div className="flex items-center justify-between border-b border-line bg-raised px-6 py-4 sm:px-8">
-              <div className="flex items-center gap-3">
-                <BrandMark tone="forest" size={28} />
-                <div>
-                  <h2 className="font-serif text-[24px] font-normal leading-7 tracking-[-0.02em] text-ink">
+            <div className="flex shrink-0 items-center justify-between gap-3 border-b border-line bg-raised px-4 py-3 sm:px-8 sm:py-4">
+              <div className="flex min-w-0 items-center gap-2.5 sm:gap-3">
+                <BrandMark tone="forest" size={26} />
+                <div className="min-w-0">
+                  <h2 className="truncate font-serif text-[19px] font-normal leading-6 tracking-[-0.02em] text-ink sm:text-[24px] sm:leading-7">
                     {form.id ? t('编辑交易 Agent') : t('打造你的交易 Agent')}
                   </h2>
-                  <p className="text-[12px] text-muted">
+                  <p className="hidden text-[12px] text-muted sm:block">
                     {t('确定性量化风控打底，绑定个人大模型 API 独立推理。')}
                   </p>
                 </div>
@@ -967,7 +995,7 @@ export function AgentsPage() {
               <button
                 type="button"
                 aria-label={t('关闭')}
-                className="grid size-9 place-items-center rounded-full border border-line-strong bg-canvas text-muted transition-colors hover:bg-sunken hover:text-ink"
+                className="grid size-9 shrink-0 place-items-center rounded-full border border-line-strong bg-canvas text-muted transition-colors hover:bg-sunken hover:text-ink"
                 onClick={() => setEditorOpen(false)}
               >
                 <X size={16} />
@@ -975,16 +1003,16 @@ export function AgentsPage() {
             </div>
 
             {/* Studio Body: 2-Column Editorial Layout */}
-            <div className="grid flex-1 overflow-y-auto lg:grid-cols-[minmax(0,1fr)_330px]">
+            <div className="grid min-h-0 flex-1 overflow-y-auto lg:grid-cols-[minmax(0,1fr)_330px]">
               {/* Left Scrollable Configuration Canvas */}
-              <div className="space-y-7 p-6 sm:p-8">
+              <div className="space-y-4 p-4 sm:space-y-7 sm:p-8">
                 {/* 01 Identity, Symbol & Mode */}
-                <section className="rounded-[24px] border border-line bg-raised p-5 sm:p-6">
-                  <div className="mb-4 text-[11px] font-semibold uppercase tracking-[0.08em] text-muted">
+                <section className="rounded-[20px] border border-line bg-raised p-4 sm:rounded-[24px] sm:p-6">
+                  <div className="mb-3.5 text-[11px] font-semibold uppercase tracking-[0.08em] text-muted sm:mb-4">
                     01 · {t('单币实时身份与运行模式')}
                   </div>
 
-                  <div className="grid gap-4 sm:grid-cols-2">
+                  <div className="grid gap-3.5 sm:grid-cols-2 sm:gap-4">
                     <Field label={t('Agent 名称')}>
                       <Input
                         required
@@ -1003,7 +1031,7 @@ export function AgentsPage() {
                     </Field>
                   </div>
 
-                  <div className="mt-5 grid gap-5 sm:grid-cols-2">
+                  <div className="mt-4 grid gap-4 sm:mt-5 sm:grid-cols-2 sm:gap-5">
                     <div>
                       <div className="mb-2 text-[12px] font-medium text-muted">{t('运行模式')}</div>
                       <div className="grid grid-cols-2 gap-2">
@@ -1016,13 +1044,13 @@ export function AgentsPage() {
                             type="button"
                             onClick={() => setForm((c) => ({ ...c, runMode: val }))}
                             className={cn(
-                              'rounded-[16px] border px-3.5 py-2.5 text-left transition-all',
+                              'rounded-[14px] border px-3 py-2 text-left transition-all sm:rounded-[16px] sm:px-3.5 sm:py-2.5',
                               form.runMode === val
                                 ? 'border-[#16382B] bg-[#16382B] text-white dark:border-[#D6EE8A] dark:bg-[#D6EE8A] dark:text-[#13261B]'
                                 : 'border-line bg-canvas text-ink hover:border-line-strong',
                             )}
                           >
-                            <div className="text-[13px] font-semibold">{title}</div>
+                            <div className="text-[12.5px] font-semibold sm:text-[13px]">{title}</div>
                             <div className={cn('mt-0.5 text-[11px]', form.runMode === val ? 'opacity-80' : 'text-muted')}>{desc}</div>
                           </button>
                         ))}
@@ -1064,23 +1092,19 @@ export function AgentsPage() {
                 </section>
 
                 {/* 02 Fixed Margin, Leverage & TP/SL */}
-                <section className="rounded-[24px] border border-line bg-raised p-5 sm:p-6">
-                  <div className="mb-4 flex items-center justify-between">
+                <section className="rounded-[20px] border border-line bg-raised p-4 sm:rounded-[24px] sm:p-6">
+                  <div className="mb-3.5 flex flex-wrap items-center justify-between gap-1.5 sm:mb-4">
                     <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-[0.08em] text-muted">
                       <Sliders size={12} /> 02 · {t('固定保证金与杠杆参数')}
                     </span>
                     <span className="text-[11px] text-faint">{t('盈利不复利 · 亏损递减 · 亏完自动暂停')}</span>
                   </div>
-                  <div className="grid grid-cols-2 gap-3.5">
+                  <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
                     <Field label={t('固定保证金 (USDT)')} hint={t('每次开仓上限，盈利不复利，亏完自动暂停')}>
                       <Input type="number" min="10" step="5" required value={form.allocatedBudgetUsdt} onChange={(e) => setForm((c) => ({ ...c, allocatedBudgetUsdt: e.target.value }))} />
                     </Field>
                     <Field label={t('杠杆倍数 (1–100x)')} hint={t('按保证金 × 杠杆计算名义仓位')}>
                       <Input type="number" min="1" max="100" required value={form.maxLeverage} onChange={(e) => setForm((c) => ({ ...c, maxLeverage: e.target.value }))} />
-                    </Field>
-                    <Field label={t('单笔可承受亏损上限 (%)')} hint={t('固定合约自动开仓时，按 Agent 当前净值的此比例计算单笔风险预算。')}>
-                      <Input type="number" min="0.2" max="100" step="0.001" required value={form.maxSingleLossPct}
-                        onChange={(e) => setForm((c) => ({ ...c, maxSingleLossPct: e.target.value }))} />
                     </Field>
                   </div>
                 </section>
@@ -1091,7 +1115,7 @@ export function AgentsPage() {
               </div>
 
               {/* Right Sticky Atmospheric Preview Card */}
-              <div className="relative flex flex-col justify-between overflow-hidden border-t border-line bg-[#143528] p-6 text-white lg:border-l lg:border-t-0">
+              <div className="relative flex flex-col justify-between overflow-hidden border-t border-line bg-[#143528] p-5 text-white sm:p-6 lg:border-l lg:border-t-0">
                 <div
                   className="pointer-events-none absolute inset-0"
                   style={{
@@ -1110,36 +1134,37 @@ export function AgentsPage() {
                     <span className="text-[11px] text-white/60">{t('实时单币连续模式')}</span>
                   </div>
 
-                  <h3 className="mt-4 font-serif text-[26px] font-normal leading-8 text-white">
+                  <h3 className="mt-4 font-serif text-[22px] font-normal leading-7 text-white sm:text-[26px] sm:leading-8">
                     {form.name.trim() || t('未命名 Agent')}
                   </h3>
                   <p className="mt-1 text-[12px] text-white/65">
                     {t('绑定合约')} · {(form.symbol.trim() || 'BTC-USDT-SWAP').toUpperCase()}
                   </p>
 
-                  <div className="mt-6 space-y-3 rounded-[20px] border border-white/12 bg-white/[0.07] p-4 text-[12px] backdrop-blur-sm">
-                    <div className="flex justify-between">
+                  <div className="mt-5 space-y-2.5 rounded-[20px] border border-white/12 bg-white/[0.07] p-4 text-[12px] backdrop-blur-sm sm:mt-6 sm:space-y-3">
+                    <div className="flex justify-between gap-2">
                       <span className="text-white/60">{t('固定保证金')}</span>
                       <span className="font-semibold text-white">{form.allocatedBudgetUsdt || 0} USDT</span>
                     </div>
-                    <div className="flex justify-between">
+                    <div className="flex justify-between gap-2">
                       <span className="text-white/60">{t('杠杆 / 名义仓位')}</span>
                       <span className="font-semibold text-white">
                         {form.maxLeverage}x · ~{(Number(form.allocatedBudgetUsdt || 0) * Number(form.maxLeverage || 1)).toFixed(0)} USDT
                       </span>
                     </div>
-                    <div className="flex justify-between">
+                    <div className="flex justify-between gap-2">
                       <span className="text-white/60">{t('止盈 / 止损')}</span>
-                      <span className="font-semibold text-[#D6EE8A]">{form.runMode === 'AUTO' ? t('三档止盈和分段止损') : t('AI 实时动态分析')}</span>
+                      <span className="text-right font-semibold text-[#D6EE8A]">{form.runMode === 'AUTO' ? t('三档止盈和分段止损') : t('AI 实时动态分析')}</span>
                     </div>
-                    <div className="flex justify-between">
+                    <div className="flex justify-between gap-2">
                       <span className="text-white/60">{t('开仓节奏')}</span>
-                      <span className="font-semibold text-[#D6EE8A]">{t('启动约 1 分钟后评估 · 平仓后重新评估')}</span>
+                      <span className="text-right font-semibold text-[#D6EE8A]">{t('启动约 1 分钟后评估 · 平仓后重新评估')}</span>
                     </div>
                   </div>
                 </div>
 
-                <div className="relative z-10 mt-6 space-y-2.5">
+                {/* Desktop Submit / Cancel Buttons */}
+                <div className="relative z-10 mt-6 hidden space-y-2.5 lg:block">
                   <button
                     type="submit"
                     disabled={submitting}
@@ -1156,6 +1181,24 @@ export function AgentsPage() {
                   </button>
                 </div>
               </div>
+            </div>
+
+            {/* Mobile Sticky Footer Action Bar (always visible without scrolling) */}
+            <div className="flex shrink-0 items-center gap-2.5 border-t border-line bg-raised px-4 py-3 pb-[calc(12px+env(safe-area-inset-bottom))] lg:hidden">
+              <button
+                type="button"
+                onClick={() => setEditorOpen(false)}
+                className="h-11 flex-1 rounded-full border border-line-strong bg-canvas text-[14px] font-medium text-ink transition-colors hover:bg-sunken"
+              >
+                {t('取消')}
+              </button>
+              <button
+                type="submit"
+                disabled={submitting}
+                className="h-11 flex-[2] rounded-full bg-[#16382B] text-[14px] font-semibold text-[#D6EE8A] shadow-[0_4px_14px_rgba(19,38,27,0.2)] transition-all hover:brightness-110 disabled:opacity-50 dark:bg-[#D6EE8A] dark:text-[#13261B]"
+              >
+                {submitting ? t('提交中') : form.id ? t('保存新版本') : t('创建交易 Agent')}
+              </button>
             </div>
           </form>
         </div>
@@ -1177,12 +1220,52 @@ export function AgentsPage() {
   );
 }
 
-function Metric({ label, value }: { label: string; value: string }) {
+function Metric({ label, value, className }: { label: string; value: string; className?: string }) {
   return (
-    <div>
-      <div className="text-[11px] text-muted">{label}</div>
-      <div className="mt-0.5 font-semibold text-ink">{value}</div>
+    <div className={cn('min-w-0', className)}>
+      <div className="text-[11px] leading-4 text-muted">{label}</div>
+      <div className="mt-0.5 truncate font-semibold tabular-nums leading-5 text-ink">{value}</div>
     </div>
+  );
+}
+
+const RuntimeClock = createContext(0);
+
+function AgentCardGrid({ running, children }: { running: boolean; children: ReactNode }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (!running) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [running]);
+
+  return (
+    <RuntimeClock.Provider value={now}>
+      <div className="mt-6 grid gap-5 lg:grid-cols-2">{children}</div>
+    </RuntimeClock.Provider>
+  );
+}
+
+function AgentUptime({ status, startedAt }: Pick<TradingAgent, 'status' | 'startedAt'>) {
+  const now = useContext(RuntimeClock);
+  const start = startedAt ? Date.parse(startedAt) : NaN;
+  let value = status === 'PAUSED' ? t('已暂停') : '—';
+  if (status === 'RUNNING' && now >= start) {
+    const elapsed = Math.floor((now - start) / 1000);
+    const days = Math.floor(elapsed / 86400);
+    const hours = Math.floor(elapsed / 3600) % 24;
+    const minutes = Math.floor(elapsed / 60) % 60;
+    const seconds = String(elapsed % 60).padStart(2, '0');
+    if (days) value = t('{days}天 {hours}小时 {minutes}分', { days, hours, minutes });
+    else if (hours) value = t('{hours}小时 {minutes}分', { hours, minutes });
+    else value = t('{minutes}分 {seconds}秒', { minutes, seconds });
+  }
+
+  return (
+    <span className="inline-flex items-center gap-1 rounded-full bg-canvas px-2.5 py-0.5 text-[11px] text-muted">
+      <Clock size={12} aria-hidden /> {t('运行时间')} <b className="font-medium tabular-nums text-ink">{value}</b>
+    </span>
   );
 }
 
@@ -1222,72 +1305,5 @@ function DecisionBadge({ decision }: { decision: string }) {
     <span className={cn('inline-flex rounded-full px-2.5 py-0.5 text-[11px] font-semibold', cls)}>
       {decision}
     </span>
-  );
-}
-
-function MiniKlineChart({ payload, symbol }: { payload?: AgentCandlePayload; symbol: string }) {
-  const bars = payload?.candles ?? [];
-  const lastPrice = payload?.lastPrice;
-  const changePct = payload?.changePct ?? 0;
-
-  if (bars.length < 2) {
-    return (
-      <div className="flex h-[108px] items-center justify-between rounded-[16px] border border-line bg-canvas px-4 text-[12px] text-muted">
-        <span>{symbol} · 1m K线加载中...</span>
-        {lastPrice != null ? <span className="font-semibold text-ink">{Number(lastPrice).toLocaleString()}</span> : null}
-      </div>
-    );
-  }
-
-  const width = 420;
-  const height = 84;
-  const padY = 6;
-  const highs = bars.map((b) => Number(b.h));
-  const lows = bars.map((b) => Number(b.l));
-  const maxP = Math.max(...highs);
-  const minP = Math.min(...lows);
-  const span = Math.max(maxP - minP, maxP * 0.0005, 1e-8);
-  const stepX = width / bars.length;
-  const bodyW = Math.max(2, Math.min(6, stepX * 0.65));
-  const yOf = (p: number) => padY + ((maxP - p) / span) * (height - padY * 2);
-
-  return (
-    <div className="rounded-[16px] border border-line bg-canvas p-3">
-      <div className="mb-1.5 flex items-center justify-between text-[11px]">
-        <div className="flex items-center gap-2">
-          <span className="font-semibold text-ink">{payload?.symbol || symbol}</span>
-          <span className="text-muted">1m</span>
-          {lastPrice != null ? (
-            <span className="font-mono font-semibold text-ink">{Number(lastPrice).toLocaleString()}</span>
-          ) : null}
-          <span className={cn('font-semibold', Number(changePct) >= 0 ? 'text-up' : 'text-down')}>
-            {Number(changePct) >= 0 ? '+' : ''}{Number(changePct).toFixed(2)}%
-          </span>
-        </div>
-        <span className="font-mono text-[10px] text-faint">
-          H {maxP.toLocaleString()} · L {minP.toLocaleString()}
-        </span>
-      </div>
-      <svg viewBox={`0 0 ${width} ${height}`} className="h-[84px] w-full overflow-visible">
-        {bars.map((b, idx) => {
-          const o = Number(b.o);
-          const h = Number(b.h);
-          const l = Number(b.l);
-          const c = Number(b.c);
-          const up = c >= o;
-          const color = up ? '#16a34a' : '#e11d48';
-          const cx = idx * stepX + stepX / 2;
-          const yTop = yOf(Math.max(o, c));
-          const yBot = yOf(Math.min(o, c));
-          const bodyH = Math.max(1.5, yBot - yTop);
-          return (
-            <g key={b.ts ?? idx}>
-              <line x1={cx} y1={yOf(h)} x2={cx} y2={yOf(l)} stroke={color} strokeWidth={1} opacity={0.85} />
-              <rect x={cx - bodyW / 2} y={yTop} width={bodyW} height={bodyH} fill={color} rx={0.8} />
-            </g>
-          );
-        })}
-      </svg>
-    </div>
   );
 }

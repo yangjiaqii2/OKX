@@ -16,6 +16,7 @@ public class AgentProperties {
     private int scanIntervalSeconds = 300;
     private int riskBlockScanIntervalSeconds = 1800;
     private int topCandidateLimit = 20;
+    private AutoReflection autoReflection = new AutoReflection();
     private AiSelection aiSelection = new AiSelection();
     private Evaluation evaluation = new Evaluation();
     private AutoTrade autoTrade = new AutoTrade();
@@ -90,6 +91,20 @@ public class AgentProperties {
             return configured;
         }
         return Math.max(1, topCandidateLimit * 3);
+    }
+
+    public static class AutoReflection {
+        private boolean enabled = true;
+        public boolean enabled() { return enabled; }
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
+    }
+
+    public AutoReflection autoReflection() {
+        return autoReflection;
+    }
+
+    public void setAutoReflection(AutoReflection autoReflection) {
+        this.autoReflection = autoReflection;
     }
 
     public AiSelection aiSelection() {

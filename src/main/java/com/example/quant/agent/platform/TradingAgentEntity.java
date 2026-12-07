@@ -78,9 +78,6 @@ public class TradingAgentEntity {
     @Column(name = "min_final_rank_score", nullable = false)
     private int minFinalRankScore = 60;
 
-    @Column(name = "max_single_loss_pct", nullable = false, precision = 6, scale = 3)
-    private BigDecimal maxSingleLossPct = new BigDecimal("1.5");
-
     @Column(name = "max_daily_loss_pct", nullable = false, precision = 6, scale = 3)
     private BigDecimal maxDailyLossPct = new BigDecimal("4.0");
 
@@ -237,8 +234,6 @@ public class TradingAgentEntity {
     public void setMinTotalScore(int minTotalScore) { this.minTotalScore = minTotalScore; }
     public int getMinFinalRankScore() { return minFinalRankScore; }
     public void setMinFinalRankScore(int minFinalRankScore) { this.minFinalRankScore = minFinalRankScore; }
-    public BigDecimal getMaxSingleLossPct() { return maxSingleLossPct; }
-    public void setMaxSingleLossPct(BigDecimal maxSingleLossPct) { this.maxSingleLossPct = maxSingleLossPct; }
     public BigDecimal getMaxDailyLossPct() { return maxDailyLossPct; }
     public void setMaxDailyLossPct(BigDecimal maxDailyLossPct) { this.maxDailyLossPct = maxDailyLossPct; }
     public TradingAgentDirection getDirectionPreference() { return directionPreference; }

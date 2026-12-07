@@ -177,6 +177,8 @@ class OkxCurrentOrderSyncServiceTest {
         TradeOrderRepository repository = mock(TradeOrderRepository.class);
         when(repository.findFirstByUserNameAndOkxOrdId(any(), any())).thenReturn(Optional.empty());
         when(repository.findFirstByUserNameAndClOrdId(any(), any())).thenReturn(Optional.empty());
+        org.springframework.test.util.ReflectionTestUtils.setField(stale, "id", 1L);
+        when(repository.findById(1L)).thenReturn(Optional.of(stale));
         when(repository.findByStatus("PARTIALLY_FILLED")).thenReturn(List.of(stale));
         when(repository.findByStatus("PROTECTION_SUBMITTED")).thenReturn(List.of());
         when(repository.findByStatus("OPEN")).thenReturn(List.of());
@@ -265,6 +267,8 @@ class OkxCurrentOrderSyncServiceTest {
         TradeOrderRepository repository = mock(TradeOrderRepository.class);
         when(repository.findByStatus("SUBMITTED")).thenReturn(List.of());
         when(repository.findByStatus("PROTECTION_SUBMITTED")).thenReturn(List.of());
+        org.springframework.test.util.ReflectionTestUtils.setField(stale, "id", 1L);
+        when(repository.findById(1L)).thenReturn(Optional.of(stale));
         when(repository.findByStatus("PARTIALLY_FILLED")).thenReturn(List.of(stale));
         when(repository.findByStatus("OPEN")).thenReturn(List.of());
         when(repository.save(any(TradeOrderEntity.class))).thenAnswer(invocation -> invocation.getArgument(0));
@@ -296,6 +300,8 @@ class OkxCurrentOrderSyncServiceTest {
         staleProtection.setStatus("PROTECTION_SUBMITTED");
         TradeOrderRepository repository = mock(TradeOrderRepository.class);
         when(repository.findByStatus("SUBMITTED")).thenReturn(List.of());
+        org.springframework.test.util.ReflectionTestUtils.setField(staleProtection, "id", 1L);
+        when(repository.findById(1L)).thenReturn(Optional.of(staleProtection));
         when(repository.findByStatus("PROTECTION_SUBMITTED")).thenReturn(List.of(staleProtection));
         when(repository.findByStatus("PARTIALLY_FILLED")).thenReturn(List.of());
         when(repository.findByStatus("OPEN")).thenReturn(List.of());
@@ -335,6 +341,8 @@ class OkxCurrentOrderSyncServiceTest {
         TradeOrderEntity child = null;
         TradeOrderRepository repository = mock(TradeOrderRepository.class);
         when(repository.findByStatus("SUBMITTED")).thenReturn(List.of());
+        org.springframework.test.util.ReflectionTestUtils.setField(parent, "id", 1L);
+        when(repository.findById(1L)).thenReturn(Optional.of(parent));
         when(repository.findByStatus("PROTECTION_SUBMITTED")).thenReturn(List.of(parent));
         when(repository.findByStatus("PARTIALLY_FILLED")).thenReturn(List.of());
         when(repository.findByStatus("OPEN")).thenReturn(List.of());

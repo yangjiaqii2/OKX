@@ -13,12 +13,12 @@ class ExitLadderTest {
     @Test void targetsMirrorTheActualRiskInBothDirections() {
         var longTargets = ExitLadder.targets(n("100"), n("1"), true, policy, rules);
         var shortTargets = ExitLadder.targets(n("100"), n("1"), false, policy, rules);
-        assertThat(longTargets.tp1()).isEqualByComparingTo("101");
-        assertThat(longTargets.tp2()).isEqualByComparingTo("102");
-        assertThat(longTargets.tp3()).isEqualByComparingTo("103");
-        assertThat(shortTargets.tp1()).isEqualByComparingTo("99");
-        assertThat(shortTargets.tp2()).isEqualByComparingTo("98");
-        assertThat(shortTargets.tp3()).isEqualByComparingTo("97");
+        assertThat(longTargets.tp1()).isEqualByComparingTo("101.5");
+        assertThat(longTargets.tp2()).isEqualByComparingTo("102.5");
+        assertThat(longTargets.tp3()).isEqualByComparingTo("104");
+        assertThat(shortTargets.tp1()).isEqualByComparingTo("98.5");
+        assertThat(shortTargets.tp2()).isEqualByComparingTo("97.5");
+        assertThat(shortTargets.tp3()).isEqualByComparingTo("96");
     }
 
     @Test void lotRemainderAlwaysBelongsToFinalExit() {

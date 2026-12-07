@@ -72,6 +72,12 @@ final class SingleSymbolLiveEntry {
     Fill open(TradingAgentEntity agent, String symbol, String side, BigDecimal budget, BigDecimal reference,
               BigDecimal suggestedStop, ExitPolicy policy, String model, String reason, SingleSymbolAiAdvisor.Signal signal,
               OkxInstrumentRules rules, List<Integer> leverageTiers) {
+        return open(agent, symbol, side, budget, reference, suggestedStop, policy, model, reason, signal, rules, leverageTiers, false);
+    }
+
+    Fill open(TradingAgentEntity agent, String symbol, String side, BigDecimal budget, BigDecimal reference,
+              BigDecimal suggestedStop, ExitPolicy policy, String model, String reason, SingleSymbolAiAdvisor.Signal signal,
+              OkxInstrumentRules rules, List<Integer> leverageTiers, boolean preferMaker) {
         // Include stopped agents: an ambiguous submission still consumes wallet capacity.
         boolean reserved = agents.findByUserNameOrderByUpdatedAtDesc(agent.getUserName()).stream()
                 .anyMatch(other -> !agent.getId().equals(other.getId()) && other.getPendingEntryJson() != null);
@@ -92,7 +98,14 @@ final class SingleSymbolLiveEntry {
                 BigDecimal max = decimal(row, side.equals("long") ? "maxBuy" : "maxSell");
                 SingleSymbolEntryRisk.requireFlat(rest, symbol, mode);
                 var book = SingleSymbolEntryRisk.book(rest, symbol, "long".equals(side), policy.slipPct());
-                var plan = SingleSymbolEntryRisk.plan(agent, symbol, side, book.entry(), rules, policy, reference, suggestedStop);
+                SingleSymbolEntryRisk.Plan plan;
+                try {
+                    plan = SingleSymbolEntryRisk.plan(agent, symbol, side, book.entry(), rules, policy,
+                            reference, suggestedStop, leverage);
+                } catch (ExitPolicyResolver.LeveragePolicyConflict conflict) {
+                    if (leverage != leverageTiers.get(leverageTiers.size() - 1)) continue tiers;
+                    throw conflict;
+                }
                 BigDecimal size = size(rules, budget, available, book.entry(), leverage, fee,
                         max.min(plan.maxContracts()).min(book.contracts()));
                 if (previousSize != null) {
@@ -113,6 +126,10 @@ final class SingleSymbolLiveEntry {
                         plan.suggestedPct().setScale(5, RoundingMode.HALF_UP),
                         policy.minimumRiskFraction().movePointRight(2).stripTrailingZeros().toPlainString(),
                         plan.policy().rPct().setScale(5, RoundingMode.HALF_UP), reason);
+                if (leverage >= 25 && !ExitPolicyResolver.overrides(agent).keySet().containsAll(
+                        List.of("tp1R", "tp2R", "tp3R", "stage1LockR", "stage2LockR"))) {
+                    riskReason = "杠杆" + leverage + "x止盈按ROE校准；" + riskReason;
+                }
                 Intent intent = new Intent(id, symbol, side, leverage, size, plan.entry(), plan.firstTarget(), plan.stop(),
                         model, riskReason, signal, plan.policy().toJson(), exchangeMode);
                 if (!leverageConfirmed) {
@@ -133,10 +150,16 @@ final class SingleSymbolLiveEntry {
                     throw new IllegalStateException("开仓意图序列化失败", ex);
                 }
                 persistIntent(agent);
+                boolean useMaker = preferMaker && book.makerPrice() != null && book.makerPrice().signum() > 0;
+                BigDecimal makerPx = useMaker ? rules.normalizePrice(book.makerPrice()) : null;
+                if (useMaker && (makerPx == null || makerPx.signum() <= 0)) useMaker = false;
                 try {
                     Map<String, Object> body = new LinkedHashMap<>(Map.of("instId", symbol, "tdMode", "isolated",
-                            "side", side.equals("long") ? "buy" : "sell", "ordType", "market",
+                            "side", side.equals("long") ? "buy" : "sell", "ordType", useMaker ? "post_only" : "market",
                             "sz", size.toPlainString(), "clOrdId", id));
+                    if (useMaker) {
+                        body.put("px", makerPx.toPlainString());
+                    }
                     if (mode == OkxPositionMode.LONG_SHORT) body.put("posSide", side);
                     body.put("attachAlgoOrds", List.of(Map.of("attachAlgoClOrdId", "A" + id,
                             "slTriggerPx", intent.sl().toPlainString(), "slTriggerPxType", "mark", "slOrdPx", "-1")));
@@ -169,7 +192,7 @@ final class SingleSymbolLiveEntry {
                 } catch (RuntimeException unknown) {
                     // Reconcile the original ID even if placement returned no acknowledgement.
                 }
-                return reconcile(intent);
+                return useMaker ? reconcileMaker(intent) : reconcile(intent);
             }
         }
         throw new IllegalStateException("交易所未接受杠杆");
@@ -199,7 +222,7 @@ final class SingleSymbolLiveEntry {
         }
     }
 
-    static final class EntryRiskException extends IllegalStateException {
+    static class EntryRiskException extends IllegalStateException {
         EntryRiskException(String message) { super(message); }
         EntryRiskException(String message, Throwable cause) { super(message, cause); }
     }
@@ -246,6 +269,46 @@ final class SingleSymbolLiveEntry {
                 ? rules.contractValue() : rules.contractValue().multiply(price);
         BigDecimal size = rules.floorToLot(notional.divide(perContract, 16, RoundingMode.DOWN).min(directionalMax));
         return size.compareTo(rules.minSize()) < 0 ? BigDecimal.ZERO : rules.capToMaxMarketSize(size);
+    }
+
+    /**
+     * 震荡/过渡市 POST_ONLY Maker 挂单对账：轮询等待最多 10 秒，未完全成交则撤单并回读最终成交量。
+     */
+    Fill reconcileMaker(Intent intent) {
+        if (intent.exitPolicyJson() != null)
+            FixedSymbolExchangeScope.requireMatch(intent.exitPolicyJson(), intent.exchangeMode(), rest.tradingMode());
+        Map<String, String> key = Map.of("instId", intent.symbol(), "clOrdId", intent.id());
+        for (int i = 0; i < 10; i++) {
+            JsonNode row = requireSuccess(gateway.queryOrder(key)).path("data").path(0);
+            if (!intent.id().equals(row.path("clOrdId").asText()) || !intent.symbol().equals(row.path("instId").asText())
+                    || row.path("ordId").asText("").isBlank()) {
+                sleepQuietly(1000L);
+                continue;
+            }
+            String state = row.path("state").asText();
+            boolean terminal = List.of("filled", "canceled", "mmp_canceled").contains(state);
+            BigDecimal filled = decimal(row, "accFillSz");
+            if (terminal) {
+                BigDecimal price = filled.signum() > 0 ? decimal(row, "avgPx") : BigDecimal.ZERO;
+                return new Fill(intent, row.path("ordId").asText(), filled, price, true);
+            }
+            sleepQuietly(1000L);
+        }
+        try {
+            gateway.cancelOrder(Map.of("instId", intent.symbol(), "clOrdId", intent.id()));
+        } catch (RuntimeException ignored) {
+            // Order may have just filled right before cancel; final query below confirms truth.
+        }
+        sleepQuietly(300L);
+        return reconcile(intent);
+    }
+
+    private static void sleepQuietly(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     Fill reconcile(Intent intent) {
