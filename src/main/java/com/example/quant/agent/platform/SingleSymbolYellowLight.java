@@ -15,6 +15,8 @@ import org.springframework.stereotype.Component;
 @Component
 final class SingleSymbolYellowLight {
     private static final Logger log = LoggerFactory.getLogger(SingleSymbolYellowLight.class);
+    private static final BigDecimal TRAIL_GAP_RATE = new BigDecimal("0.0020");
+    private static final BigDecimal MIN_PROFIT_CLEARANCE_RATE = new BigDecimal("0.0015");
     private final DirectionalConfluenceScorer scorer;
     private final OkxInstrumentRulesProvider instruments;
     private final boolean enabled;
@@ -69,29 +71,44 @@ final class SingleSymbolYellowLight {
         BigDecimal cost = entry.multiply(trade.getExitPolicyJson() == null ? new BigDecimal("0.0020")
                 : ExitPolicy.fromJson(trade.getExitPolicyJson()).costFraction());
         BigDecimal net = favorable.subtract(cost);
-        boolean profit = net.signum() > 0;
-        BigDecimal move = profit ? cost.add(net.multiply(new BigDecimal("0.50")))
-                : risk.multiply(new BigDecimal("-0.55"));
-        if (!profit && favorable.compareTo(move) <= 0) {
-            return lead >= 20 ? new Action(lead, net, null, "黄灯预警主动减损平仓") : null;
+        BigDecimal target;
+        if (net.signum() > 0) {
+            target = profitTarget(entry, live, cost, net, instruments.rules(symbol).tickSize(), isLong, lead);
+        } else {
+            BigDecimal move = risk.multiply(new BigDecimal("-0.55"));
+            if (favorable.compareTo(move) <= 0) {
+                return lead >= 20 ? new Action(lead, net, null, "黄灯预警主动减损平仓") : null;
+            }
+            BigDecimal tick = instruments.rules(symbol).tickSize();
+            target = entry.add(isLong ? move : move.negate());
+            target = roundToTick(target, tick, isLong ? RoundingMode.CEILING : RoundingMode.FLOOR);
+            BigDecimal clearance = isLong ? live.subtract(target) : target.subtract(live);
+            if (clearance.compareTo(tick.multiply(BigDecimal.valueOf(2))) < 0) return null;
         }
-        BigDecimal tick = instruments.rules(symbol).tickSize();
-        BigDecimal minGap = tick.multiply(BigDecimal.valueOf(2));
-        BigDecimal target = entry.add(isLong ? move : move.negate());
-        target = target.divide(tick, 0, isLong ? RoundingMode.CEILING : RoundingMode.FLOOR).multiply(tick);
-        BigDecimal clearance = isLong ? live.subtract(target) : target.subtract(live);
-        if (clearance.compareTo(minGap) < 0) target = null;
-        if (profit && lead >= 25) {
-            BigDecimal trailGap = live.multiply(new BigDecimal("0.0006")).max(minGap);
-            BigDecimal trail = isLong ? live.subtract(trailGap) : live.add(trailGap);
-            trail = trail.divide(tick, 0, isLong ? RoundingMode.FLOOR : RoundingMode.CEILING).multiply(tick);
-            target = SingleSymbolLadderExecution.tighter(target, trail, isLong);
-        }
-        if (target == null || target.signum() <= 0) return null;
+        if (target.signum() <= 0) return null;
         BigDecimal existing = SingleSymbolLadderExecution.tighter(trade.getSlPrice(), trade.getConfirmedStopPrice(), isLong);
         existing = SingleSymbolLadderExecution.tighter(existing, state.stop, isLong);
         if (existing != null && (isLong ? target.compareTo(existing) <= 0 : target.compareTo(existing) >= 0)) return null;
         state.stop = target;
         return new Action(lead, net, target, null);
+    }
+
+    private static BigDecimal profitTarget(BigDecimal entry, BigDecimal live, BigDecimal cost, BigDecimal net,
+                                           BigDecimal tick, boolean isLong, double lead) {
+        boolean strong = lead >= 25;
+        BigDecimal gap = live.multiply(strong ? TRAIL_GAP_RATE : MIN_PROFIT_CLEARANCE_RATE)
+                .max(tick.multiply(BigDecimal.valueOf(2)));
+        BigDecimal boundary = roundToTick(isLong ? live.subtract(gap) : live.add(gap), tick,
+                isLong ? RoundingMode.FLOOR : RoundingMode.CEILING);
+        if (strong) return boundary;
+
+        BigDecimal move = cost.add(net.multiply(new BigDecimal("0.50")));
+        BigDecimal halfNetTarget = roundToTick(isLong ? entry.add(move) : entry.subtract(move), tick,
+                isLong ? RoundingMode.CEILING : RoundingMode.FLOOR);
+        return isLong ? halfNetTarget.min(boundary) : halfNetTarget.max(boundary);
+    }
+
+    private static BigDecimal roundToTick(BigDecimal price, BigDecimal tick, RoundingMode rounding) {
+        return price.divide(tick, 0, rounding).multiply(tick);
     }
 }

@@ -87,31 +87,61 @@ class SingleSymbolYellowLightTest {
         trade.setInitialStopPrice(new BigDecimal("1521"));
         trade.setSlPrice(trade.getInitialStopPrice());
         tick(180, "1506.1", 25);
-        assertThat(yellow.stop(7L)).isEqualByComparingTo("1507.01");
-        tick(210, "1505.1", 30);
-        assertThat(yellow.stop(7L)).isEqualByComparingTo("1506.01");
-        tick(240, "1505.1", 30);
-        tick(270, "1505.5", 30);
-        assertThat(yellow.stop(7L)).isEqualByComparingTo("1506.01");
+        assertThat(yellow.stop(7L)).isEqualByComparingTo("1509.12");
+        tick(210, "1500.0", 30);
+        assertThat(yellow.stop(7L)).isEqualByComparingTo("1503.00");
+        tick(240, "1500.0", 30);
+        tick(270, "1500.5", 30);
+        assertThat(yellow.stop(7L)).isEqualByComparingTo("1503.00");
         verify(protection, times(2)).reconcile(agent, symbol);
         verifyNoInteractions(gateway);
     }
 
-    @Test void strongLeadKeepsTighterHalfNetStopWhenItHasEnoughClearance() {
+    @Test void strongLeadTrailsLongDirectlyEvenWhenHalfNetWouldBeTighter() {
         lead = 25;
         var action = yellow.evaluate(agent, trade, symbol, new BigDecimal("100.28"), store.snapshot(symbol),
                 opened.plusSeconds(180), true, new BigDecimal("0.28"), BigDecimal.ONE);
         assertThat(action.closeReason()).isNull();
-        assertThat(action.stop()).isEqualByComparingTo("100.24");
+        assertThat(action.stop()).isEqualByComparingTo("100.07");
     }
 
-    @Test void strongLeadUsesTwoTickTrailWhenHalfNetStopIsTooClose() {
+    @Test void strongLeadUsesTwoTicksWhenWiderThanPercentageTrail() {
         when(instruments.rules(symbol)).thenReturn(new OkxInstrumentRules(symbol, BigDecimal.ONE, "ETH",
-                BigDecimal.ONE, BigDecimal.ONE, new BigDecimal("0.1")));
+                BigDecimal.ONE, BigDecimal.ONE, new BigDecimal("0.25")));
         tick(180, "100.55", 25);
-        assertThat(yellow.stop(7L)).isEqualByComparingTo("100.3");
+        assertThat(yellow.stop(7L)).isEqualByComparingTo("100.00");
         verify(protection).reconcile(agent, symbol);
         verifyNoInteractions(gateway);
+    }
+
+    @Test void ordinaryWarningGivesBarelyProfitableShortMinimumClearance() {
+        agent.setActivePositionSide("short");
+        trade.setEntryPrice(new BigDecimal("1497.19")); // Net move 0.35562 after costs.
+        trade.setInitialStopPrice(new BigDecimal("1500"));
+        trade.setSlPrice(trade.getInitialStopPrice());
+        tick(180, "1493.84", 24.99);
+        tick(210, "1493.84", 24.99);
+        assertThat(yellow.stop(7L)).isEqualByComparingTo("1496.09");
+        verify(protection).reconcile(agent, symbol);
+        verifyNoInteractions(gateway);
+    }
+
+    @Test void ordinaryWarningLeavesAtLeastTwoTicksBelowLiveForLong() {
+        when(instruments.rules(symbol)).thenReturn(new OkxInstrumentRules(symbol, BigDecimal.ONE, "ETH",
+                BigDecimal.ONE, BigDecimal.ONE, new BigDecimal("0.25")));
+        tick(180, "100.75", 15);
+        tick(210, "100.75", 15);
+        assertThat(yellow.stop(7L)).isEqualByComparingTo("100.25");
+    }
+
+    @Test void strongWarningPreservesTighterExistingStopUntilPriceMovesFarther() {
+        trade.setConfirmedStopPrice(new BigDecimal("100.10"));
+        tick(180, "100.28", 25);
+        assertThat(yellow.stop(7L)).isNull();
+        verifyNoInteractions(protection);
+        tick(210, "100.35", 25);
+        assertThat(yellow.stop(7L)).isEqualByComparingTo("100.14");
+        verify(protection).reconcile(agent, symbol);
     }
 
     @Test void lossTightensOnlyWithBufferAndClosesOnConfirmedLeadAtTwenty() {
@@ -186,7 +216,7 @@ class SingleSymbolYellowLightTest {
         verifyNoInteractions(scorer);
         engine.yellowLight = yellow;
         tick(181, "101", 25);
-        assertThat(trade.getSlPrice()).isEqualByComparingTo("100.93");
+        assertThat(trade.getSlPrice()).isEqualByComparingTo("100.79");
         verify(records).saveAndFlush(trade);
         verifyNoInteractions(gateway, protection);
     }
