@@ -60,6 +60,18 @@ class AutoCloseReflectionServiceTest {
         verify(memories).recordAutoReflection("alice", 7L, 8L, "LIVE", "AUTO_CLOSE_AI", "LESSON", "BTC", "开仓前复核深度。");
     }
 
+    @Test void invalidReflectionTriesBackupAndHonorsItsSkip() {
+        trade.setEntryPrice(new BigDecimal("99.85")); // The rule would write a slippage lesson.
+        var backup = new LlmRuntimeConfig("backup", "test", "backup");
+        when(profiles.resolveRuntimeConfigs("alice", 2L)).thenReturn(List.of(config, backup));
+        when(ai.completeJson(eq(config), anyString(), anyString())).thenReturn(mapper.createObjectNode());
+        when(ai.completeJson(eq(backup), anyString(), anyString())).thenReturn(mapper.createObjectNode().put("shouldWrite", false));
+
+        assertThat(service.evaluate(agent, trade, "平仓", "LIVE")).isEmpty();
+        verify(ai).completeJson(eq(backup), anyString(), anyString());
+        verify(memories, never()).recordAutoReflection(any(), any(), any(), any(), any(), any(), any(), any());
+    }
+
     @ParameterizedTest @ValueSource(booleans = {true, false})
     void aiSkipOrBlankContentDoesNotRunRules(boolean shouldWrite) {
         trade.setEntryPrice(BigDecimal.ONE); // Would always trigger a rule.

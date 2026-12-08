@@ -136,8 +136,8 @@ export const quantApi = {
     if (params.status) q.set('status', params.status);
     return quantFetch(`/agents/all-trades?${q.toString()}`);
   },
-  agentCandles: (id: number, limit = 60) =>
-    quantFetch(`/agents/${encodeURIComponent(String(id))}/candles?limit=${encodeURIComponent(String(limit))}`),
+  agentCandles: (id: number, limit = 60, bar = '1m') =>
+    quantFetch(`/agents/${encodeURIComponent(String(id))}/candles?limit=${encodeURIComponent(String(limit))}&bar=${encodeURIComponent(bar)}`),
   deleteAgent: (id: number) =>
     quantFetch(`/agents/${encodeURIComponent(String(id))}`, { method: 'DELETE' }),
   agentWsStatus: () => quantFetch('/agents/ws-status'),

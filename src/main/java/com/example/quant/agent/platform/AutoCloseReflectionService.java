@@ -89,11 +89,11 @@ public class AutoCloseReflectionService {
         Duration held = trade.getOpenedAt() == null ? null : Duration.between(trade.getOpenedAt(), trade.getClosedAt());
         Lesson lesson = null;
         try {
-            var runtime = profiles.resolveRuntimeConfig(agent.owner(), agent.profileId());
-            if (runtime.isPresent()) {
+            var models = AgentLlmFailover.resolve(profiles, agent.owner(), agent.profileId(), agent.id());
+            if (!models.isEmpty()) {
                 String context = memories.buildMemoryContext(agent.id(), agent.owner());
-                JsonNode response = ai.completeJson(runtime.get(), PROMPT, digest(agent, trade, reason, mode, held, stats, context));
-                lesson = parse(response);
+                String prompt = digest(agent, trade, reason, mode, held, stats, context);
+                lesson = models.attempt(trade.getSymbol(), runtime -> parse(ai.completeJson(runtime, PROMPT, prompt)));
                 if (lesson == null) return Optional.empty(); // A valid AI skip is final.
             }
         } catch (RuntimeException ex) {

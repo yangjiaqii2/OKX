@@ -81,7 +81,8 @@ class UserLlmProfileServiceTest {
 
             @Override
             public String decode(String value) {
-                return value.startsWith("enc:") ? value.substring(4) : value;
+                if (!value.startsWith("enc:")) throw new IllegalArgumentException("invalid ciphertext");
+                return value.substring(4);
             }
         };
 
@@ -132,6 +133,38 @@ class UserLlmProfileServiceTest {
         assertThat(service.statusForUser("alice").activeProfileId()).isEqualTo(second.id());
         assertThat(service.resolveActiveRuntimeConfig("alice"))
                 .contains(new LlmRuntimeConfig("https://api.openai.com/v1", "sk-second-secret-key", "gpt-4o-mini"));
+    }
+
+    @Test
+    void prefersSelectedProfileAndKeepsOwnerAndRepositoryOrderForBackups() {
+        addProfile("alice", "default", true);
+        var preferred = addProfile("alice", "preferred", false);
+        addProfile("alice", "newer", false);
+        var otherUser = addProfile("bob", "private", true);
+        store.get(1).setUpdatedAt(java.time.Instant.EPOCH);
+
+        assertThat(service.resolveRuntimeConfigs(" alice ", preferred.id())).extracting(LlmRuntimeConfig::modelName)
+                .containsExactly("preferred", "default", "newer");
+        assertThat(service.resolveRuntimeConfigs("alice", otherUser.id())).extracting(LlmRuntimeConfig::modelName)
+                .containsExactly("default", "newer", "preferred");
+        assertThat(service.resolveRuntimeConfigs("alice", null)).extracting(LlmRuntimeConfig::modelName)
+                .containsExactly("default", "newer", "preferred");
+    }
+
+    @Test
+    void skipsUndecodablePreferredProfileAndStillResolvesBackup() {
+        var invalid = addProfile("alice", "invalid", true);
+        addProfile("alice", "backup", false);
+        store.get(0).setApiKeyEncoded("corrupt");
+        assertThat(service.resolveRuntimeConfigs("alice", invalid.id()))
+                .containsExactly(new LlmRuntimeConfig("https://example.test", "test", "backup"));
+        assertThatThrownBy(() -> service.resolveRuntimeConfig("alice", invalid.id()))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    private UserLlmProfileView addProfile(String owner, String model, boolean active) {
+        return service.saveForUser(owner, new SaveUserLlmProfileRequest(
+                null, model, "https://example.test", model, "test", active));
     }
 
     @Test

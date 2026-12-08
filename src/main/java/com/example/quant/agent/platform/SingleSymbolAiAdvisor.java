@@ -1,7 +1,6 @@
 package com.example.quant.agent.platform;
 
 import com.example.quant.ai.AiAnalysisService;
-import com.example.quant.ai.LlmRuntimeConfig;
 import com.example.quant.ai.UserLlmProfileService;
 import com.example.quant.crypto.OkxMarketService;
 import com.example.quant.crypto.dto.ContractCandle;
@@ -15,7 +14,6 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
-import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -341,24 +339,23 @@ public class SingleSymbolAiAdvisor {
             return fallbackPlan(ruleSkip, ruleFallback.direction(), livePrice, atr14, policy, mode, "REALTIME_RULE", ruleFallback.reason());
         }
 
-        Optional<LlmRuntimeConfig> runtimeOpt;
+        AgentLlmFailover models;
         try {
-            runtimeOpt = llmProfileService.resolveRuntimeConfig(agent.getUserName(), agent.getLlmProfileId());
+            models = AgentLlmFailover.resolve(llmProfileService, agent.getUserName(), agent.getLlmProfileId(), agent.getId());
         } catch (RuntimeException unavailable) {
             return fallbackPlan(ruleSkip, ruleFallback.direction(), livePrice, atr14, policy, mode, "RULE_FALLBACK",
                     "个人模型配置读取失败，使用行情规则 · " + ruleFallback.reason());
         }
-        if (runtimeOpt.isEmpty()) {
+        if (models.isEmpty()) {
             return fallbackPlan(ruleSkip, ruleFallback.direction(), livePrice, atr14, policy, mode, "REALTIME_RULE",
                     "未配置个人大模型，降级实时指标: " + ruleFallback.reason());
         }
 
-        LlmRuntimeConfig runtime = runtimeOpt.get();
         EntryPrompt prompt = priceActionMode
                 ? priceActionPrompt(agent, symbol, livePrice, view, policy, assessment, assessedAt)
                 : legacyPrompt(agent, symbol, livePrice, view, atr14, policy, effectiveLeverage, profile, assessment);
         try {
-            JsonNode json = aiAnalysisService.completeJson(runtime, prompt.system(), prompt.user());
+            JsonNode json = models.attempt(symbol, runtime -> aiAnalysisService.completeJson(runtime, prompt.system(), prompt.user()));
             String rawDir = json.path("direction").asText("").trim().toUpperCase(java.util.Locale.ROOT);
             JsonNode confidenceNode = json.path("confidence");
             BigDecimal confidence = confidenceNode.isNumber() ? confidenceNode.decimalValue() : null;
@@ -368,7 +365,7 @@ public class SingleSymbolAiAdvisor {
                 boolean lowConfidence = confidence != null && (confidence.compareTo(BigDecimal.valueOf(80)) < 0
                         || confidence.compareTo(BigDecimal.valueOf(100)) > 0);
                 if ("NEUTRAL".equals(rawDir) || lowConfidence) {
-                    return skipped(runtime.modelName(), json.path("reason").asText("模型观望或置信度不足"),
+                    return skipped(models.modelName(), json.path("reason").asText("模型观望或置信度不足"),
                             new Signal("AI", rawDir, mode), "SKIP_AI_NEUTRAL", confidence);
                 }
             }
@@ -418,12 +415,12 @@ public class SingleSymbolAiAdvisor {
             if (!allowsDirection(agent.getDirectionPreference(), direction)) {
                 String conflict = "AI=" + rawDir + " · " + mode + " → " + direction
                         + "，与 Agent 方向限制 " + agent.getDirectionPreference() + " 冲突";
-                return skipped(runtime.modelName(), conflict + " · " + reason, signal, "SKIP_DIRECTION_CONFLICT", confidence);
+                return skipped(models.modelName(), conflict + " · " + reason, signal, "SKIP_DIRECTION_CONFLICT", confidence);
             }
             if (!priceActionMode && assessment != null && assessment.skipFor(direction) != null) {
-                return skipped(runtime.modelName(), reason, signal, assessment.skipFor(direction), confidence);
+                return skipped(models.modelName(), reason, signal, assessment.skipFor(direction), confidence);
             }
-            return new AiTradePlan(direction, validTp, validSl, runtime.modelName(), reason, signal, json.path("exitPlan"), prompt.preferMaker(), null, confidence);
+            return new AiTradePlan(direction, validTp, validSl, models.modelName(), reason, signal, json.path("exitPlan"), prompt.preferMaker(), null, confidence);
         } catch (Exception ex) {
             log.warn("SingleSymbolAiAdvisor fallback agentId={} symbol={} error={}", agent.getId(), symbol, ex.getClass().getSimpleName());
             return fallbackPlan(ruleSkip, ruleFallback.direction(), livePrice, atr14, policy, mode, "RULE_FALLBACK",
@@ -1222,7 +1219,11 @@ public class SingleSymbolAiAdvisor {
         return new AiTradePlan(direction, tp, sl, model, reason, new Signal("RULE", null, mode));
     }
 
-    public record HoldingReviewDecision(boolean shouldClose, String reason) {}
+    public record HoldingReviewDecision(boolean shouldClose, String reason, String modelName) {
+        public HoldingReviewDecision(boolean shouldClose, String reason) {
+            this(shouldClose, reason, null);
+        }
+    }
 
     /**
      * 持仓中趋势反转复审：先由硬指标（5m EMA20 + 15m 涨跌双双反转）过滤，再交 AI 终审 HOLD/CLOSE。
@@ -1252,13 +1253,13 @@ public class SingleSymbolAiAdvisor {
         if (llmProfileService == null || aiAnalysisService == null) {
             return new HoldingReviewDecision(false, "大模型未配置，保持持仓");
         }
-        Optional<LlmRuntimeConfig> runtimeOpt;
+        AgentLlmFailover models;
         try {
-            runtimeOpt = llmProfileService.resolveRuntimeConfig(agent.getUserName(), agent.getLlmProfileId());
+            models = AgentLlmFailover.resolve(llmProfileService, agent.getUserName(), agent.getLlmProfileId(), agent.getId());
         } catch (RuntimeException ex) {
             return new HoldingReviewDecision(false, "读取模型配置失败，保持持仓");
         }
-        if (runtimeOpt.isEmpty()) {
+        if (models.isEmpty()) {
             return new HoldingReviewDecision(false, "未配置个人模型，保持持仓");
         }
         List<ContractCandle> macro1h = loadMacro1hCandles(symbol);
@@ -1288,13 +1289,13 @@ public class SingleSymbolAiAdvisor {
                 symbol, dirLabel, fmtPrice(entryPrice), fmtPrice(livePrice), fmtPrice(slPrice), fmtPrice(tpPrice),
                 pnlR, heldMinutes, digest);
         try {
-            JsonNode json = aiAnalysisService.completeJson(runtimeOpt.get(), systemPrompt, userPrompt);
+            JsonNode json = models.attempt(symbol, runtime -> aiAnalysisService.completeJson(runtime, systemPrompt, userPrompt));
             String action = json.path("action").asText("HOLD").trim().toUpperCase(java.util.Locale.ROOT);
             String reason = json.path("reason").asText("").trim();
             if ("CLOSE".equals(action)) {
-                return new HoldingReviewDecision(true, reason.isEmpty() ? "AI判定趋势反转破位" : reason);
+                return new HoldingReviewDecision(true, reason.isEmpty() ? "AI判定趋势反转破位" : reason, models.modelName());
             }
-            return new HoldingReviewDecision(false, reason.isEmpty() ? "AI判定继续持有" : reason);
+            return new HoldingReviewDecision(false, reason.isEmpty() ? "AI判定继续持有" : reason, models.modelName());
         } catch (Exception ex) {
             log.warn("SingleSymbolAiAdvisor reviewOpenPosition failed agentId={} symbol={}: {}",
                     agent.getId(), symbol, ex.getClass().getSimpleName());

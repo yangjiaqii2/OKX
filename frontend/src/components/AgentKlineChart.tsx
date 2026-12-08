@@ -1,12 +1,16 @@
 import { Trigger as DialogTrigger } from '@radix-ui/react-dialog';
-import { Maximize2 } from 'lucide-react';
+import { Loader2, Maximize2 } from 'lucide-react';
 import { useLayoutEffect, useMemo, useRef, useState, type PointerEvent } from 'react';
 import { t, useLanguage } from '../i18n';
 import { Dialog, DialogContent } from './ui/dialog';
 
-type Candle = { ts: number; o: number; h: number; l: number; c: number; v: number };
+const intervals = ['1m', '5m', '15m', '1H', '4H', '24H'] as const;
+export type CandleInterval = typeof intervals[number];
+
+type Candle = { ts: number; o: number; h: number; l: number; c: number; vol: number };
 
 export type AgentCandlePayload = {
+  bar: CandleInterval;
   symbol: string;
   lastPrice?: number | null;
   changePct?: number | null;
@@ -27,7 +31,12 @@ type PriceLine = { label: string; price: number; color: string };
 const up = '#16a34a';
 const down = '#e11d48';
 
-export function AgentKlineChart({ payload, symbol, entryPrice, trade }: {
+export function AgentKlineChart({ agentId, selectedBar, onBarChange, switching, failed, payload, symbol, entryPrice, trade }: {
+  agentId: number;
+  selectedBar: CandleInterval;
+  onBarChange: (id: number, bar: CandleInterval) => void;
+  switching?: boolean;
+  failed?: boolean;
   payload?: AgentCandlePayload;
   symbol: string;
   entryPrice?: number | null;
@@ -38,15 +47,6 @@ export function AgentKlineChart({ payload, symbol, entryPrice, trade }: {
   const dragged = useRef(false);
   const name = payload?.symbol || symbol;
   const language = useLanguage();
-  if (!payload?.candles.length) {
-    return (
-      <div className="flex h-[108px] items-center justify-between rounded-[16px] border border-line bg-canvas px-4 text-xs text-muted">
-        <span>{name} · 1m · {payload ? t('暂无K线数据') : t('K线加载中')}</span>
-        {payload?.lastPrice != null && <b>{payload.lastPrice.toLocaleString(language)}</b>}
-      </div>
-    );
-  }
-
   const lines: PriceLine[] = [];
   function addLine(label: string, price: number | null | undefined, color: string) {
     if (price != null && Number.isFinite(price) && price > 0) lines.push({ label, price, color });
@@ -60,7 +60,27 @@ export function AgentKlineChart({ payload, symbol, entryPrice, trade }: {
       addLine(trade.confirmedStopPrice != null ? t('已回读止损') : t('计划止损'), trade.confirmedStopPrice ?? trade.slPrice, down);
     }
   }
-  const title = `${name} · 1m · ${t('K线图')}`;
+  const title = `${name} · ${selectedBar} · ${t('K线图')}`;
+  const loading = switching || (!payload && !failed);
+  const showPlot = payload && payload.candles.length > 0 && (payload.bar === selectedBar || switching);
+  const message = loading
+    ? t('正在加载 {bar} K 线', { bar: selectedBar })
+    : failed ? t('K线加载失败') : t('暂无K线数据');
+  function plot(expanded: boolean) {
+    return (
+      <span aria-busy={loading} className="relative block">
+        {showPlot && <span className={loading ? 'pointer-events-none block opacity-30' : 'block'}>
+          <CandlePlot key={payload.bar} bars={payload.candles} interval={payload.bar} lines={lines} expanded={expanded} />
+        </span>}
+        {(!showPlot || loading) && (
+          <span role="status" className={`flex items-center justify-center gap-2 text-xs text-muted ${showPlot ? 'absolute inset-0' : expanded ? 'h-[440px]' : 'h-[108px]'}`}>
+            {loading && <Loader2 size={14} aria-hidden className="animate-spin motion-reduce:animate-none" />}
+            {message}
+          </span>
+        )}
+      </span>
+    );
+  }
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
@@ -85,30 +105,49 @@ export function AgentKlineChart({ payload, symbol, entryPrice, trade }: {
         >
           <span className="mb-2 flex flex-wrap items-center gap-x-2 text-[11px]">
             <strong className="text-ink">{name}</strong>
-            <span className="text-muted">1m</span>
-            {payload.lastPrice != null && <b className="font-mono text-ink">{payload.lastPrice.toLocaleString(language, { maximumSignificantDigits: 10 })}</b>}
-            {payload.changePct != null &&
+            <span className="rounded bg-sunken px-1.5 font-mono text-muted">{selectedBar}</span>
+            {payload?.lastPrice != null && <b className="font-mono text-ink">{payload.lastPrice.toLocaleString(language, { maximumSignificantDigits: 10 })}</b>}
+            {payload?.bar === selectedBar && payload.changePct != null &&
               <span title={t('图示区间涨跌幅')} className={payload.changePct >= 0 ? 'text-up' : 'text-down'}>
                 {payload.changePct >= 0 ? '+' : ''}{payload.changePct.toFixed(2)}%
               </span>}
             <span className="ml-auto inline-flex items-center gap-1 text-muted"><Maximize2 size={12} />{t('点击放大')}</span>
           </span>
-          <CandlePlot bars={payload.candles} lines={lines} />
+          {plot(false)}
         </button>
       </DialogTrigger>
       <DialogContent title={title} description={t('移动指针或左右滑动查看每根 K 线的数据。')} className="w-[min(1080px,calc(100vw-24px))] p-4 sm:p-6">
-        <CandlePlot bars={payload.candles} lines={lines} expanded />
+        <div role="group" aria-label={t('K线周期')} className="mb-4 inline-flex max-w-full flex-wrap gap-1 rounded-lg border border-line bg-canvas p-1">
+          {intervals.map(interval => (
+            <button key={interval} type="button" aria-pressed={selectedBar === interval}
+              className="rounded-md px-2.5 py-1.5 font-mono text-xs text-muted hover:bg-sunken focus-visible:outline-accent aria-pressed:bg-ink aria-pressed:text-raised sm:px-3.5"
+              onClick={event => {
+                event.stopPropagation();
+                if (interval !== selectedBar || failed) onBarChange(agentId, interval);
+              }}>
+              {interval}
+            </button>
+          ))}
+        </div>
+        {plot(true)}
       </DialogContent>
     </Dialog>
   );
 }
 
-function CandlePlot({ bars, lines, expanded = false }: { bars: Candle[]; lines: PriceLine[]; expanded?: boolean }) {
+function candleTime(ts: number, interval: CandleInterval, hover = false) {
+  const date = new Date(ts);
+  const two = (value: number) => String(value).padStart(2, '0');
+  const day = `${two(date.getMonth() + 1)}-${two(date.getDate())}`;
+  if (interval === '24H') return hover ? `${date.getFullYear()}-${day}` : day;
+  const time = `${two(date.getHours())}:${two(date.getMinutes())}`;
+  return hover || interval.endsWith('H') ? `${day} ${time}` : time;
+}
+
+function CandlePlot({ bars, interval, lines, expanded = false }: { bars: Candle[]; interval: CandleInterval; lines: PriceLine[]; expanded?: boolean }) {
   const language = useLanguage();
   const formats = useMemo(() => ({
     price: new Intl.NumberFormat(language, { maximumSignificantDigits: 10 }),
-    time: new Intl.DateTimeFormat(language, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }),
-    dateTime: new Intl.DateTimeFormat(language, { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }),
   }), [language]);
   const svg = useRef<SVGSVGElement>(null);
   const [width, setWidth] = useState(expanded ? 900 : 420);
@@ -148,8 +187,9 @@ function CandlePlot({ bars, lines, expanded = false }: { bars: Candle[]; lines: 
   const bodyWidth = Math.min(12, step * 0.68);
   const x = (i: number) => left + (i + 0.5) * step;
   const y = (p: number) => priceTop + (high - p) / (high - low) * (priceBottom - priceTop);
-  const maxVolume = Math.max(...bars.map(b => b.v), Number.EPSILON);
-  const timeCount = Math.min(bars.length, Math.max(2, Math.min(7, Math.floor((right - left) / 68))));
+  const maxVolume = Math.max(...bars.map(b => b.vol), Number.EPSILON);
+  const tickWidth = interval === '1H' || interval === '4H' ? 110 : 68;
+  const timeCount = Math.min(bars.length, Math.max(2, Math.min(7, Math.floor((right - left) / tickWidth))));
   function point(event: PointerEvent<SVGSVGElement>) {
     const bounds = event.currentTarget.getBoundingClientRect();
     if (!bounds.width) return;
@@ -160,9 +200,9 @@ function CandlePlot({ bars, lines, expanded = false }: { bars: Candle[]; lines: 
   return (
     <span className="block">
       <span className={`mb-2 grid grid-cols-4 gap-x-2 gap-y-1 tabular-nums text-ink ${expanded ? 'sticky top-0 z-10 rounded-lg bg-canvas p-3 text-xs sm:grid-cols-8' : 'text-[10px]'}`}>
-        <span className="col-span-2 whitespace-nowrap"><span className="text-muted">{t('时间')} </span>{formats.dateTime.format(bar.ts)}</span>
+        <span className="col-span-2 whitespace-nowrap"><span className="text-muted">{t('时间')} </span>{candleTime(bar.ts, interval, true)}</span>
         <span className={bar.c >= bar.o ? 'text-up' : 'text-down'}>{change == null ? '—' : `${change >= 0 ? '+' : ''}${change.toFixed(2)}%`}</span>
-        <span><span className="text-muted">Vol </span>{formats.price.format(bar.v)}</span>
+        <span><span className="text-muted">Vol </span>{formats.price.format(bar.vol)}</span>
         {(['o', 'h', 'l', 'c'] as const).map(key =>
           <span key={key}><span className="text-muted">{key.toUpperCase()} </span>{formats.price.format(bar[key])}</span>)}
       </span>
@@ -181,7 +221,7 @@ function CandlePlot({ bars, lines, expanded = false }: { bars: Candle[]; lines: 
         {hover != null && <rect x={x(index) - step / 2} y={0} width={step} height={expanded ? volumeBottom : height} fill="currentColor" opacity={0.09} />}
         {bars.map((b, i) => {
           const color = b.c >= b.o ? up : down;
-          const volumeHeight = b.v / maxVolume * (volumeBottom - volumeTop);
+          const volumeHeight = b.vol / maxVolume * (volumeBottom - volumeTop);
           return (
             <g key={b.ts}>
               <line x1={x(i)} x2={x(i)} y1={y(b.h)} y2={y(b.l)} stroke={color} />
@@ -199,7 +239,7 @@ function CandlePlot({ bars, lines, expanded = false }: { bars: Candle[]; lines: 
           {Array.from({ length: timeCount }, (_, n) => {
             const i = Math.round(n * (bars.length - 1) / Math.max(1, timeCount - 1));
             return <text key={i} x={x(i)} y={height - 8} textAnchor={n === 0 ? 'start' : n === timeCount - 1 ? 'end' : 'middle'}
-              className="fill-muted text-[11px]">{formats.time.format(bars[i].ts)}</text>;
+              className="fill-muted text-[11px]">{candleTime(bars[i].ts, interval)}</text>;
           })}
         </>}
         {hover != null && <g pointerEvents="none">

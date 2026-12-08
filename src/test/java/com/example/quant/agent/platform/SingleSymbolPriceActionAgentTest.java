@@ -32,6 +32,7 @@ class SingleSymbolPriceActionAgentTest {
     private final DirectionalConfluenceScorer scorer = mock(DirectionalConfluenceScorer.class);
     private final TradingAgentEntity agent = new TradingAgentEntity();
     private final LlmRuntimeConfig runtime = new LlmRuntimeConfig("test", "test", "model");
+    private final LlmRuntimeConfig backup = new LlmRuntimeConfig("backup-url", "test", "backup");
     private final ObjectMapper json = new ObjectMapper();
 
     @BeforeEach void setup() {
@@ -163,6 +164,65 @@ class SingleSymbolPriceActionAgentTest {
         assertThat(plan.skipReason()).isEqualTo("SKIP_WEAK_GAP");
         assertThat(plan.direction()).isNull();
         if (!configured) verifyNoInteractions(model);
+    }
+
+    @Test void exhaustedCreditUsesBackupDecisionAndReportsItsModelName() {
+        assessment(null, null);
+        var unused = new LlmRuntimeConfig("unused", "test", "third");
+        when(profiles.resolveRuntimeConfigs("test", null)).thenReturn(List.of(runtime, backup, unused));
+        when(model.completeJson(eq(runtime), anyString(), anyString()))
+                .thenThrow(new IllegalStateException("AI request failed HTTP 429: credit_balance_exhausted"));
+        when(model.completeJson(eq(backup), anyString(), anyString())).thenReturn(answer("SHORT"));
+
+        var plan = analyze();
+
+        assertThat(plan.direction()).isEqualTo("SHORT");
+        assertThat(plan.signal().source()).isEqualTo("AI");
+        assertThat(plan.modelName()).isEqualTo("backup");
+        var calls = inOrder(model);
+        var system = ArgumentCaptor.forClass(String.class);
+        var user = ArgumentCaptor.forClass(String.class);
+        calls.verify(model).completeJson(eq(runtime), system.capture(), user.capture());
+        calls.verify(model).completeJson(backup, system.getValue(), user.getValue());
+        verifyNoMoreInteractions(model);
+        verify(profiles, never()).resolveRuntimeConfig(anyString(), any());
+    }
+
+    @Test void exhaustedModelsUseRulePlan() {
+        assessment(null, null);
+        when(profiles.resolveRuntimeConfigs("test", null)).thenReturn(List.of(runtime, backup));
+        when(model.completeJson(eq(runtime), anyString(), anyString())).thenThrow(new IllegalStateException("HTTP 403"));
+        when(model.completeJson(eq(backup), anyString(), anyString())).thenThrow(new IllegalStateException("HTTP 503"));
+
+        var plan = analyze();
+
+        assertThat(plan.direction()).isEqualTo("LONG");
+        assertThat(plan.signal().source()).isEqualTo("RULE");
+        assertThat(plan.modelName()).isEqualTo("RULE_FALLBACK");
+        var calls = inOrder(model);
+        calls.verify(model).completeJson(eq(runtime), anyString(), anyString());
+        calls.verify(model).completeJson(eq(backup), anyString(), anyString());
+        verifyNoMoreInteractions(model);
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {true, false})
+    void reversalReviewUsesBackupOrKeepsThePositionWhenAllFail(boolean backupAvailable) {
+        var bars = java.util.stream.IntStream.range(0, 6).mapToObj(i -> new ContractCandle(
+                Instant.ofEpochSecond(i * 300L), PRICE, PRICE, PRICE, PRICE, BigDecimal.ONE)).toList();
+        when(market.candles(eq(SYMBOL), eq("5m"), eq(60), any())).thenReturn(bars);
+        when(profiles.resolveRuntimeConfigs("test", null)).thenReturn(List.of(runtime, backup));
+        when(model.completeJson(eq(runtime), anyString(), anyString())).thenThrow(new IllegalStateException("invalid JSON"));
+        var second = when(model.completeJson(eq(backup), anyString(), anyString()));
+        if (backupAvailable) second.thenReturn(json.createObjectNode().put("action", "CLOSE").put("reason", "结构破位"));
+        else second.thenThrow(new IllegalStateException("timeout"));
+
+        var decision = advisor.reviewOpenPosition(agent, SYMBOL, "long", PRICE, BigDecimal.valueOf(99),
+                BigDecimal.valueOf(98), BigDecimal.valueOf(104), -0.5, 20, null, null);
+
+        assertThat(decision.shouldClose()).isEqualTo(backupAvailable);
+        assertThat(decision.reason()).isEqualTo(backupAvailable ? "结构破位" : "AI复审异常，保持持仓");
+        assertThat(decision.modelName()).isEqualTo(backupAvailable ? "backup" : null);
+        verify(model).completeJson(eq(backup), anyString(), anyString());
     }
 
     @Test void failureWithoutRuleBlockUsesTheRuleSideAndStructuralExitBounds() {

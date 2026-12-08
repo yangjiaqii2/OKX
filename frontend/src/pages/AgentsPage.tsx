@@ -1,7 +1,8 @@
-import { AgentKlineChart, type AgentCandlePayload } from '../components/AgentKlineChart';
-import { FixedContractExitAudit, type FixedTradeAudit } from '../components/FixedContractExitAudit';
+import { AgentKlineChart, type AgentCandlePayload, type CandleInterval } from '../components/AgentKlineChart';
+import { AgentTradeDetails, type AgentTradeRecord } from '../components/AgentTradeDetails';
+import { AgentRunDetails, type AgentRun } from '../components/AgentRunDetails';
 import { BookOpen, Bot, Check, Clock, Pause, Pin, Play, Plus, ShieldCheck, Sliders, Sparkles, Terminal, Trash2, X, Zap } from 'lucide-react';
-import { createContext, type FormEvent, type ReactNode, useContext, useEffect, useState } from 'react';
+import { createContext, type FormEvent, type ReactNode, useContext, useEffect, useRef, useState } from 'react';
 import { useNotify } from 'react-admin';
 import { Link, useSearchParams } from 'react-router-dom';
 import { quantApi, type ExitOverrides } from '../api/quantApi';
@@ -72,30 +73,6 @@ type TradingAgent = {
   activeMarginUsdt?: number | null;
 };
 
-type AgentRunStep = {
-  stepNo: number;
-  stage: string;
-  status: string;
-  detail: string;
-  elapsedMs: number;
-};
-
-type AgentRun = {
-  id: number;
-  agentId: number;
-  agentVersionNo: number;
-  scanRunId?: string | null;
-  runMode: string;
-  decision: string;
-  selectedInstId?: string | null;
-  selectedDirection?: string | null;
-  llmModel?: string | null;
-  summaryReason?: string | null;
-  steps: AgentRunStep[];
-  elapsedMs: number;
-  createdAt: string;
-};
-
 type LlmProfileOption = {
   id: number;
   name: string;
@@ -121,60 +98,6 @@ type AgentMemory = {
   pinned: boolean;
   enabled: boolean;
   updatedAt: string;
-};
-
-const protectionLabels: Record<string, string> = {
-  PROTECTION_CONFIRMED: '保护单已确认',
-  AWAITING_POSITION_UPDATE: '等待持仓张数更新',
-  AWAITING_TARGET_AMENDMENT: '等待止盈调整确认',
-  SMALL_POSITION_TRAILING: '小仓位追踪止损',
-  RUNNER_PROTECTED: '剩余仓位追踪止损',
-  AWAITING_STOP_CONFIRMATION: '等待止损确认',
-  AWAITING_STOP_AMENDMENT: '等待止损调整确认',
-  AWAITING_TARGET_CONFIRMATION: '等待分档止盈确认',
-  QUANTITY_RECONCILIATION_PENDING: '持仓张数待核对',
-  ENTRY_PARTIALLY_FILLED: '开仓部分成交',
-  EXIT_EXECUTION_PENDING: '退出成交待确认',
-  RETIRING_LEGACY_OCO: '正在替换旧保护单',
-  RETRYING_POST_ONLY: '正在重挂只挂单止盈',
-  POST_ONLY_FALLBACK: '只挂单已降级为标记价市价止盈',
-  SINGLE_TARGET_PROTECTED: '小仓位单档止盈已就绪',
-  AWAITING_ENTRY_FEE: '等待实际开仓费用',
-  EXIT_FILL_FACTS_PENDING: '等待退出成交明细',
-  RECONCILIATION_PENDING: '等待交易所对账',
-  RETIRING_EXIT_ORDERS: '正在清理平仓残单',
-  RETIRING_REDUNDANT_STOP: '正在清理重复止损',
-  RETIRED: '残单已清理',
-};
-
-type AgentTradeRecord = FixedTradeAudit & {
-  id: number;
-  agentId: number;
-  symbol: string;
-  direction: string;
-  orderId?: string | null;
-  marginUsdt: number;
-  leverage: number;
-  contractSize: number;
-  entryPrice: number;
-  tpPrice?: number | null;
-  slPrice?: number | null;
-  tp2Price?: number | null;
-  tp3Price?: number | null;
-  confirmedStopPrice?: number | null;
-  protectionStatus?: string | null;
-  protectionStage?: number | null;
-  exitPrice?: number | null;
-  realizedPnlUsdt?: number | null;
-  feeUsdt?: number | null;
-  status: string;
-  aiModel?: string | null;
-  aiRawDirection?: string | null;
-  aiDirectionMode?: string | null;
-  signalSource?: string | null;
-  analysisReason?: string | null;
-  openedAt: string;
-  closedAt?: string | null;
 };
 
 type AgentFormState = {
@@ -217,14 +140,25 @@ export function AgentsPage() {
   const [form, setForm] = useState<AgentFormState>(() => defaultSingleSymbolForm());
   const [selectedTraceAgent, setSelectedTraceAgent] = useState<TradingAgent | null>(null);
   const [runs, setRuns] = useState<AgentRun[]>([]);
+  const runsRequest = useRef(0);
+  const [runsError, setRunsError] = useState(false);
   const [loadingRuns, setLoadingRuns] = useState(false);
   const [selectedMemoryAgent, setSelectedMemoryAgent] = useState<TradingAgent | null>(null);
   const [memories, setMemories] = useState<AgentMemory[]>([]);
   const [loadingMemories, setLoadingMemories] = useState(false);
   const [selectedTradeAgent, setSelectedTradeAgent] = useState<TradingAgent | null>(null);
   const [tradeRecords, setTradeRecords] = useState<AgentTradeRecord[]>([]);
+  const tradesRequest = useRef(0);
+  const [tradesError, setTradesError] = useState(false);
   const [loadingTrades, setLoadingTrades] = useState(false);
-  const [candlesByAgent, setCandlesByAgent] = useState<Record<number, AgentCandlePayload & { openTrade?: AgentTradeRecord }>>({});
+  const [candlesByAgent, setCandlesByAgent] = useState<Record<number, {
+    selectedBar: CandleInterval;
+    data?: AgentCandlePayload;
+    openTrade?: AgentTradeRecord;
+    failed?: boolean;
+    switching?: boolean;
+  }>>({});
+  const candleRequests = useRef(new Map<number, { bar: CandleInterval; pending: boolean }>());
   const [reflecting, setReflecting] = useState(false);
   const [newMemory, setNewMemory] = useState({ memoryType: 'USER_RULE', instId: '', content: '', pinned: true });
   const [deleteTarget, setDeleteTarget] = useState<TradingAgent | null>(null);
@@ -239,7 +173,7 @@ export function AgentsPage() {
       setAgents(Array.isArray(list) ? list : []);
       setWsStatus(ws ?? {});
       if (Array.isArray(list) && list.length > 0) {
-        void loadCandlesForAgents(list);
+        loadCandlesForAgents(list);
       }
     } catch (error) {
       notify(error instanceof Error ? error.message : t('加载交易 Agent 失败'), { type: 'error' });
@@ -275,25 +209,30 @@ export function AgentsPage() {
         const list = (await quantApi.agents()) as TradingAgent[];
         if (Array.isArray(list)) {
           setAgents(list);
-          void loadCandlesForAgents(list);
+          loadCandlesForAgents(list);
         }
       } catch {
-        void loadCandlesForAgents(agents);
+        loadCandlesForAgents(agents);
       }
     }, 10000);
     return () => window.clearInterval(timer);
   }, [agents.length]);
 
   async function loadRuns(agent: TradingAgent) {
+    const request = ++runsRequest.current;
     setSelectedTraceAgent(agent);
     setLoadingRuns(true);
+    setRunsError(false);
     try {
       const list = (await quantApi.agentRuns(agent.id, 20)) as AgentRun[];
+      if (request !== runsRequest.current) return;
       setRuns(Array.isArray(list) ? list : []);
     } catch (error) {
+      if (request !== runsRequest.current) return;
+      setRunsError(true);
       notify(error instanceof Error ? error.message : t('加载决策轨迹失败'), { type: 'error' });
     } finally {
-      setLoadingRuns(false);
+      if (request === runsRequest.current) setLoadingRuns(false);
     }
   }
 
@@ -365,45 +304,52 @@ export function AgentsPage() {
     }
   }
 
-  async function loadCandlesForAgents(list: TradingAgent[]) {
-    const entries = await Promise.all(
-      list.map(async (a) => {
-        try {
-          const [data, trades] = await Promise.all([
-            quantApi.agentCandles(a.id, 60) as Promise<AgentCandlePayload>,
-            a.activePositionSide
-              ? (quantApi.agentTrades(a.id, 1) as Promise<AgentTradeRecord[]>).catch(() => [])
-              : [],
-          ]);
-          const openTrade = trades.find((trade) =>
-            trade.status === 'OPEN' && trade.symbol === data.symbol &&
-            trade.direction.toUpperCase() === a.activePositionSide?.toUpperCase(),
-          );
-          return [a.id, { ...data, openTrade }] as const;
-        } catch {
-          return null;
-        }
-      }),
-    );
-    setCandlesByAgent((prev) => {
-      const next = { ...prev };
-      for (const item of entries) {
-        if (item) next[item[0]] = item[1];
-      }
-      return next;
-    });
+  function loadCandlesForAgents(list: TradingAgent[]) {
+    for (const agent of list) void loadAgentCandles(agent.id, agent.activePositionSide);
+  }
+
+  async function loadAgentCandles(id: number, side?: string | null, selectedBar?: CandleInterval) {
+    const previous = candleRequests.current.get(id);
+    const bar = selectedBar ?? previous?.bar ?? '1m';
+    if (previous?.pending && previous.bar === bar) return;
+
+    const request = { bar, pending: true };
+    candleRequests.current.set(id, request);
+    if (selectedBar) {
+      setCandlesByAgent(prev => ({ ...prev, [id]: { ...prev[id], selectedBar: bar, switching: true, failed: false } }));
+    }
+    try {
+      const [data, trades] = await Promise.all([
+        quantApi.agentCandles(id, 60, bar) as Promise<AgentCandlePayload>,
+        side ? (quantApi.agentTrades(id, 1) as Promise<AgentTradeRecord[]>).catch(() => []) : [],
+      ]);
+      if (candleRequests.current.get(id) !== request) return;
+      const openTrade = trades.find(trade => trade.status === 'OPEN' && trade.symbol === data.symbol &&
+        trade.direction.toUpperCase() === side?.toUpperCase());
+      setCandlesByAgent(prev => ({ ...prev, [id]: { selectedBar: bar, data, openTrade } }));
+    } catch {
+      if (candleRequests.current.get(id) !== request) return;
+      setCandlesByAgent(prev => ({ ...prev, [id]: { ...prev[id], selectedBar: bar, switching: false, failed: true } }));
+    } finally {
+      request.pending = false;
+    }
   }
 
   async function loadTrades(agent: TradingAgent) {
+    const request = ++tradesRequest.current;
     setSelectedTradeAgent(agent);
     setLoadingTrades(true);
+    setTradesError(false);
     try {
-      const data = (await quantApi.agentTrades(agent.id, 30)) as AgentTradeRecord[];
+      const data = (await quantApi.agentTrades(agent.id, 100)) as AgentTradeRecord[];
+      if (request !== tradesRequest.current) return;
       setTradeRecords(Array.isArray(data) ? data : []);
     } catch (error) {
+      if (request !== tradesRequest.current) return;
+      setTradesError(true);
       notify(error instanceof Error ? error.message : t('加载开仓记录失败'), { type: 'error' });
     } finally {
-      setLoadingTrades(false);
+      if (request === tradesRequest.current) setLoadingTrades(false);
     }
   }
 
@@ -623,7 +569,12 @@ export function AgentsPage() {
 
                 <div className="mt-4">
                   <AgentKlineChart
-                    payload={candlesByAgent[agent.id]}
+                    agentId={agent.id}
+                    selectedBar={candlesByAgent[agent.id]?.selectedBar ?? '1m'}
+                    onBarChange={(id, bar) => void loadAgentCandles(id, agent.activePositionSide, bar)}
+                    switching={candlesByAgent[agent.id]?.switching}
+                    failed={candlesByAgent[agent.id]?.failed}
+                    payload={candlesByAgent[agent.id]?.data}
                     symbol={agent.activeSymbol || agent.symbolWhitelist || '—'}
                     entryPrice={agent.activePositionSide ? agent.activeEntryPrice : null}
                     trade={agent.activePositionSide?.toUpperCase() === candlesByAgent[agent.id]?.openTrade?.direction.toUpperCase()
@@ -635,13 +586,13 @@ export function AgentsPage() {
                   <Metric
                     className="col-span-2 border-b border-line pb-2.5 sm:order-3 sm:col-span-1 sm:border-b-0 sm:pb-0"
                     label={t('累计 / 浮动盈亏')}
-                    value={`${Number(agent.cumulativeRealizedPnlUsdt ?? 0) >= 0 ? '+' : ''}${Number(agent.cumulativeRealizedPnlUsdt ?? 0).toFixed(2)} / ${Number(candlesByAgent[agent.id]?.unrealizedPnl ?? 0) >= 0 ? '+' : ''}${Number(candlesByAgent[agent.id]?.unrealizedPnl ?? 0).toFixed(2)}`}
+                    value={`${Number(agent.cumulativeRealizedPnlUsdt ?? 0) >= 0 ? '+' : ''}${Number(agent.cumulativeRealizedPnlUsdt ?? 0).toFixed(2)} / ${Number(candlesByAgent[agent.id]?.data?.unrealizedPnl ?? 0) >= 0 ? '+' : ''}${Number(candlesByAgent[agent.id]?.data?.unrealizedPnl ?? 0).toFixed(2)}`}
                   />
                   <Metric className="sm:order-1" label={t('固定保证金')} value={`${agent.allocatedBudgetUsdt} USDT`} />
                   <Metric
                     className="sm:order-2"
                     label={t('现有可用保证金')}
-                    value={`${(Number(agent.currentEquityUsdt ?? agent.allocatedBudgetUsdt) + Number(candlesByAgent[agent.id]?.unrealizedPnl ?? 0)).toFixed(2)} USDT`}
+                    value={`${(Number(agent.currentEquityUsdt ?? agent.allocatedBudgetUsdt) + Number(candlesByAgent[agent.id]?.data?.unrealizedPnl ?? 0)).toFixed(2)} USDT`}
                   />
                   <Metric className="sm:order-4" label={t('杠杆 / 止盈止损')} value={`${agent.maxLeverage}x · ${agent.mode === 'SINGLE_SYMBOL' && agent.runMode === 'AUTO' ? t('三档止盈') : 'AI'}`} />
                   <Metric className="sm:order-5" label={t('手续费')} value={`${Number(agent.cumulativeFeeUsdt ?? 0).toFixed(2)} USDT`} />
@@ -818,14 +769,14 @@ export function AgentsPage() {
       {/* Decision Trace Modal */}
       {selectedTraceAgent ? (
         <div className="fixed inset-0 z-50 flex items-end justify-center bg-[#0B1712]/65 p-0 backdrop-blur-sm sm:items-center sm:p-4">
-          <div className="flex h-[92dvh] w-full max-w-[880px] flex-col overflow-hidden rounded-t-[22px] border border-line bg-raised shadow-[0_24px_70px_rgba(0,0,0,0.35)] sm:h-auto sm:max-h-[85dvh] sm:rounded-[26px]">
+          <div role="dialog" aria-modal="true" aria-label={t('决策轨迹')} className="flex h-[92dvh] w-full max-w-[880px] flex-col overflow-hidden rounded-t-[22px] border border-line bg-raised shadow-[0_24px_70px_rgba(0,0,0,0.35)] sm:h-auto sm:max-h-[85dvh] sm:rounded-[26px]">
             <div className="flex items-center justify-between gap-3 border-b border-line px-4 py-3 sm:px-6 sm:py-4">
               <div className="min-w-0">
                 <h2 className="truncate font-serif text-[18px] font-medium text-ink sm:text-[22px]">
                   {selectedTraceAgent.name} · {t('决策轨迹')}
                 </h2>
                 <p className="mt-0.5 text-[12px] text-muted">
-                  {t('展示 AI 方向判定、仓位计算与 OKX 下单执行的完整记录。')}
+                  {t('最近 20 次运行的评估结果、下单过程与耗时。')}
                 </p>
               </div>
               <Button variant="ghost" size="sm" className="shrink-0" onClick={() => setSelectedTraceAgent(null)}>
@@ -835,49 +786,12 @@ export function AgentsPage() {
             <div className="min-h-0 flex-1 overflow-y-auto p-4 pb-[calc(16px+env(safe-area-inset-bottom))] sm:p-6">
               {loadingRuns ? (
                 <PanelState loading />
+              ) : runsError ? (
+                <p className="text-[13px] text-down">{t('加载决策轨迹失败')}</p>
               ) : runs.length === 0 ? (
                 <p className="text-[13px] text-muted">{t('暂无运行记录。点击卡片上的「立即试跑」可马上生成一条完整决策轨迹。')}</p>
               ) : (
-                <div className="space-y-3.5">
-                  {runs.map((run) => (
-                    <div key={run.id} className="rounded-[18px] border border-line bg-canvas p-4">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <DecisionBadge decision={run.decision} />
-                          {run.selectedInstId ? (
-                            <span className="text-[13px] font-semibold text-ink">
-                              {run.selectedInstId} {run.selectedDirection ?? ''}
-                            </span>
-                          ) : null}
-                          <span className="text-[12px] text-muted">
-                            v{run.agentVersionNo} · {run.runMode} · {run.llmModel || t('实时引擎')} · {run.elapsedMs}ms
-                          </span>
-                        </div>
-                        <span className="text-[12px] text-faint">{new Date(run.createdAt).toLocaleString()}</span>
-                      </div>
-                      {run.summaryReason ? (
-                        <p className="mt-2 text-[13px] leading-5 text-ink/90">{run.summaryReason}</p>
-                      ) : null}
-                      {run.steps && run.steps.length > 0 ? (
-                        <div className="mt-3 grid gap-2 sm:grid-cols-3">
-                          {run.steps.map((step) => (
-                            <div key={`${run.id}-${step.stepNo}`} className="rounded-[14px] border border-line bg-raised p-3">
-                              <div className="flex items-center justify-between text-[11px] font-semibold">
-                                <span className="text-ink">{step.stepNo}. {step.stage}</span>
-                                <span className={cn(
-                                  step.status === 'PASSED' ? 'text-up' : step.status === 'SKIPPED' ? 'text-muted' : 'text-down',
-                                )}>
-                                  {step.status} · {step.elapsedMs}ms
-                                </span>
-                              </div>
-                              <p className="mt-1.5 text-[12px] leading-5 text-muted">{step.detail}</p>
-                            </div>
-                          ))}
-                        </div>
-                      ) : null}
-                    </div>
-                  ))}
-                </div>
+                <AgentRunDetails runs={runs} />
               )}
             </div>
           </div>
@@ -887,14 +801,14 @@ export function AgentsPage() {
       {/* Agent Trade Records Modal */}
       {selectedTradeAgent ? (
         <div className="fixed inset-0 z-50 flex items-end justify-center bg-[#0B1712]/65 p-0 backdrop-blur-sm sm:items-center sm:p-4">
-          <div className="flex h-[92dvh] w-full max-w-[920px] flex-col overflow-hidden rounded-t-[22px] border border-line bg-raised shadow-[0_24px_70px_rgba(0,0,0,0.35)] sm:h-auto sm:max-h-[85dvh] sm:rounded-[26px]">
+          <div role="dialog" aria-modal="true" aria-label={t('开仓记录')} className="flex h-[92dvh] w-full max-w-[920px] flex-col overflow-hidden rounded-t-[22px] border border-line bg-raised shadow-[0_24px_70px_rgba(0,0,0,0.35)] sm:h-auto sm:max-h-[85dvh] sm:rounded-[26px]">
             <div className="flex items-center justify-between gap-3 border-b border-line px-4 py-3 sm:px-6 sm:py-4">
               <div className="min-w-0">
                 <h2 className="truncate font-serif text-[18px] font-medium text-ink sm:text-[22px]">
                   {selectedTradeAgent.name} · {t('开仓记录')}
                 </h2>
                 <p className="mt-0.5 text-[12px] text-muted">
-                  {t('记录该 Agent 每笔实时开平仓、保证金、AI 止盈止损与已实现盈亏。')}
+                  {t('总览与明细按该 Agent 最近 100 笔开仓记录统计。')}
                 </p>
               </div>
               <Button variant="ghost" size="sm" className="shrink-0" onClick={() => setSelectedTradeAgent(null)}>
@@ -904,64 +818,14 @@ export function AgentsPage() {
             <div className="min-h-0 flex-1 overflow-y-auto p-4 pb-[calc(16px+env(safe-area-inset-bottom))] sm:p-6">
               {loadingTrades ? (
                 <PanelState loading />
+              ) : tradesError ? (
+                <p className="text-[13px] text-down">{t('加载开仓记录失败')}</p>
               ) : tradeRecords.length === 0 ? (
                 <p className="text-[13px] text-muted">{t('暂无开仓记录。启动约 1 分钟后开始评估开仓条件。')}</p>
               ) : (
-                <div className="space-y-3">
-                  {tradeRecords.map((tr) => (
-                    <div key={tr.id} className="rounded-[18px] border border-line bg-canvas p-4 text-[12px]">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className={cn(
-                            'rounded-full px-2.5 py-0.5 text-[11px] font-semibold',
-                            tr.direction === 'LONG' ? 'bg-emerald-500/15 text-up' : 'bg-rose-500/15 text-down',
-                          )}>
-                            {tr.direction}
-                          </span>
-                          <span className="font-semibold text-ink">{tr.symbol}</span>
-                          <span className={cn(
-                            'rounded-full px-2 py-0.5 text-[11px] font-semibold',
-                            tr.status === 'OPEN' ? 'bg-[#D6EE8A] text-[#13261B]' : 'bg-sunken text-muted',
-                          )}>
-                            {tr.status === 'OPEN' ? t('持仓中') : t('已平仓')}
-                          </span>
-                          <span className="text-muted">{tr.aiModel || 'AI'}</span>
-                        </div>
-                        <span className="text-faint">{new Date(tr.openedAt).toLocaleString()}</span>
-                      </div>
-                      <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-6">
-                        <div><span className="text-muted">{t('保证金 / 杠杆')}: </span><b className="text-ink">{tr.marginUsdt} U · {tr.leverage}x</b></div>
-                        <div><span className="text-muted">{t('张数 / 入场')}: </span><b className="text-ink">{tr.contractSize} @ {tr.entryPrice}</b></div>
-                        <div><span className="text-muted">{t('计划止盈')}: </span><b className="text-up">{[tr.tpPrice, tr.tp2Price, tr.tp3Price].filter((v) => v != null).join(' / ') || '—'}</b></div>
-                        <div><span className="text-muted">{t('计划止损')}: </span><b className="text-down">{tr.slPrice ?? '—'}</b></div>
-                        <div><span className="text-muted">{t('手续费')}: </span><b className="text-ink">{tr.exitPolicyJson && tr.status === 'OPEN' && tr.actualEntryFeeUsdt == null
-                          ? t('等待交易所回读') : `${Number(tr.feeUsdt ?? 0).toFixed(2)} U`}</b></div>
-                        <div>
-                          <span className="text-muted">{t('已实现盈亏')}: </span>
-                          <b className={cn(Number(tr.realizedPnlUsdt ?? 0) >= 0 ? 'text-up' : 'text-down')}>
-                            {tr.realizedPnlUsdt == null ? '-' : `${Number(tr.realizedPnlUsdt) >= 0 ? '+' : ''}${Number(tr.realizedPnlUsdt).toFixed(2)} U`}
-                          </b>
-                        </div>
-                      </div>
-                      {tr.status === 'OPEN' && !tr.orderId?.startsWith('PAPER-') && (
-                        <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-muted">
-                          <span>{t('保护状态')} · {t(protectionLabels[tr.protectionStatus ?? ''] ?? tr.protectionStatus ?? '等待交易所回读')}</span>
-                          <span>{t('已回读止损')} · {tr.confirmedStopPrice ?? '—'}</span>
-                          <span>{t('保护阶段')} · {tr.protectionStage ?? 0}</span>
-                        </div>
-                      )}
-                      <FixedContractExitAudit trade={tr} />
-                      {tr.signalSource && <p className="mt-2 text-muted">
-                        {tr.signalSource === 'RULE' ? t('行情规则信号') : t('AI 原始方向') + ' ' + tr.aiRawDirection}
-                        {tr.aiDirectionMode && <> · {tr.aiDirectionMode === 'REVERSE' ? t('反向 AI') : t('跟随 AI')}</>}
-                        {' · '}{t('实际开仓方向')} {tr.direction}
-                      </p>}
-                      {tr.analysisReason ? (
-                        <p className="mt-2 text-muted">{tr.analysisReason}</p>
-                      ) : null}
-                    </div>
-                  ))}
-                </div>
+                <AgentTradeDetails trades={tradeRecords}
+                  candles={candlesByAgent[selectedTradeAgent.id]?.failed ? undefined : candlesByAgent[selectedTradeAgent.id]?.data}
+                  activeTradeId={candlesByAgent[selectedTradeAgent.id]?.openTrade?.id} />
               )}
             </div>
           </div>
@@ -1288,22 +1152,6 @@ function StatusBadge({ status }: { status: TradingAgent['status'] }) {
   return (
     <span className="inline-flex items-center rounded-full bg-sunken px-2.5 py-0.5 text-[11px] font-medium text-muted">
       {t('已暂停')}
-    </span>
-  );
-}
-
-function DecisionBadge({ decision }: { decision: string }) {
-  const cls =
-    decision === 'OPEN_LONG' || decision === 'PAPER_TRADE'
-      ? 'bg-[#D6EE8A] text-[#13261B]'
-      : decision === 'OPEN_SHORT' || decision === 'MANUAL_ORDER_CREATED' || decision === 'AUTO_ORDER_EXECUTED'
-        ? 'bg-[#16382B] text-[#F7FAF4]'
-        : decision === 'CLOSED' || decision === 'SKIP'
-          ? 'bg-sunken text-muted'
-          : 'bg-down-soft text-down';
-  return (
-    <span className={cn('inline-flex rounded-full px-2.5 py-0.5 text-[11px] font-semibold', cls)}>
-      {decision}
     </span>
   );
 }

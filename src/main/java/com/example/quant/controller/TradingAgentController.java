@@ -28,9 +28,10 @@ import com.fasterxml.jackson.databind.JsonNode;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.util.ArrayList;
-import java.util.Collections;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.function.Supplier;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -244,7 +245,16 @@ public class TradingAgentController {
     }
 
     @GetMapping("/{id}/candles")
-    public Object candles(@PathVariable Long id, @RequestParam(defaultValue = "60") int limit) {
+    public Object candles(@PathVariable Long id, @RequestParam(defaultValue = "60") int limit,
+                          @RequestParam(defaultValue = "1m") String bar) {
+        String normalizedBar = switch (bar.trim().toLowerCase(Locale.ROOT)) {
+            case "5m" -> "5m";
+            case "15m" -> "15m";
+            case "1h" -> "1H";
+            case "4h" -> "4H";
+            case "24h" -> "24H";
+            default -> "1m";
+        };
         TradingAgentView view = agentService.getForCurrentUser(id);
         String symbol = view.activeSymbol() != null && !view.activeSymbol().isBlank()
                 ? view.activeSymbol()
@@ -258,12 +268,12 @@ public class TradingAgentController {
         List<Map<String, Object>> bars = new ArrayList<>();
         BigDecimal lastPrice = null;
 
-        // 优先取内存实时 WS K 线；不足时用 OKX REST 补齐历史 1m K 线
+        // WS 只缓存 1m；其他周期直接取交易所对应周期的历史数据。
         InMemoryMarketStateStore.SymbolMarketView live = marketStateStore == null ? null : marketStateStore.snapshot(symbol);
         if (live != null) {
             lastPrice = live.lastPrice();
         }
-        if (live != null && live.candles1m() != null && live.candles1m().size() >= Math.min(20, capped)) {
+        if ("1m".equals(normalizedBar) && live != null && live.candles1m() != null && live.candles1m().size() >= Math.min(20, capped)) {
             List<MarketEvent.CandleEvent> list = live.candles1m();
             int start = Math.max(0, list.size() - capped);
             for (int i = start; i < list.size(); i++) {
@@ -274,31 +284,35 @@ public class TradingAgentController {
                         "h", c.high(),
                         "l", c.low(),
                         "c", c.close(),
-                        "v", c.volume()
+                        "v", c.volume(),
+                        "vol", c.volume()
                 ));
             }
         } else if (okxRestClient != null) {
             try {
+                String okxBar = "24H".equals(normalizedBar) ? "1D" : normalizedBar;
                 JsonNode data = okxRestClient.publicGet("/api/v5/market/candles?instId="
-                        + OkxRestClient.encode(symbol) + "&bar=1m&limit=" + capped).path("data");
+                        + OkxRestClient.encode(symbol) + "&bar=" + okxBar + "&limit=" + capped).path("data");
                 if (data != null && data.isArray()) {
                     for (JsonNode row : data) {
                         if (row.isArray() && row.size() >= 6) {
+                            BigDecimal volume = new BigDecimal(row.get(5).asText());
                             bars.add(Map.of(
                                     "ts", row.get(0).asLong(),
                                     "o", new BigDecimal(row.get(1).asText()),
                                     "h", new BigDecimal(row.get(2).asText()),
                                     "l", new BigDecimal(row.get(3).asText()),
                                     "c", new BigDecimal(row.get(4).asText()),
-                                    "v", new BigDecimal(row.get(5).asText())
+                                    "v", volume,
+                                    "vol", volume
                             ));
                         }
                     }
-                    Collections.reverse(bars);
                 }
             } catch (Exception ignored) {
-                // fallback to whatever WS already has
+                // Keep any successfully decoded candles.
             }
+            bars.sort(Comparator.comparingLong(candle -> (long) candle.get("ts")));
         }
         if (lastPrice == null && !bars.isEmpty()) {
             lastPrice = (BigDecimal) bars.get(bars.size() - 1).get("c");
@@ -332,6 +346,8 @@ public class TradingAgentController {
 
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("symbol", symbol);
+        out.put("bar", normalizedBar);
+        out.put("entryPrice", view.activeEntryPrice());
         out.put("lastPrice", lastPrice);
         out.put("changePct", changePct);
         out.put("unrealizedPnl", unrealizedPnl);

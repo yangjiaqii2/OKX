@@ -7,7 +7,6 @@ import com.example.quant.agent.budget.AutoTradeBudgetService;
 import com.example.quant.agent.budget.BudgetReservation;
 import com.example.quant.agent.execution.AutoTradeRecordService;
 import com.example.quant.ai.AiAnalysisService;
-import com.example.quant.ai.LlmRuntimeConfig;
 import com.example.quant.ai.UserLlmProfileService;
 import com.example.quant.auth.AuthUserContext;
 import com.example.quant.config.TradingProperties;
@@ -38,7 +37,6 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -268,8 +266,8 @@ public class TradingAgentOrchestrator {
 
             // Step 2: Resolve User BYOK LLM Profile & Structured Decision
             long llmStart = System.nanoTime();
-            Optional<LlmRuntimeConfig> runtimeOpt = llmProfileService.resolveRuntimeConfig(agent.getUserName(), agent.getLlmProfileId());
-            if (runtimeOpt.isEmpty()) {
+            var models = AgentLlmFailover.resolve(llmProfileService, agent.getUserName(), agent.getLlmProfileId(), agent.getId());
+            if (models.isEmpty()) {
                 decision = "BLOCKED";
                 errorCode = "LLM_PROFILE_MISSING";
                 summaryReason = "未配置个人大模型 API Key（BYOK），已拦截本轮决策";
@@ -277,15 +275,16 @@ public class TradingAgentOrchestrator {
                 return persistRun(agent, scanId, decision, null, null, null, summaryReason, errorCode, steps, elapsedMs(startedAt));
             }
 
-            LlmRuntimeConfig runtime = runtimeOpt.get();
-            llmModel = runtime.modelName();
+            llmModel = models.modelName();
             String memoryContext = memoryService == null
                     ? ""
                     : memoryService.buildMemoryContext(agent.getId(), agent.getUserName());
             String systemPrompt = buildSystemPrompt(agent, agent.isToolCallingEnabled());
             StringBuilder promptBuilder = new StringBuilder(buildCandidateDigestPrompt(agent, filtered, v2Scores, memoryContext));
 
-            JsonNode llmJson = aiAnalysisService.completeJson(runtime, systemPrompt, promptBuilder.toString());
+            JsonNode llmJson = models.attempt("scan", runtime ->
+                    aiAnalysisService.completeJson(runtime, systemPrompt, promptBuilder.toString()));
+            llmModel = models.modelName();
             int toolCallsUsed = 0;
             while (agent.isToolCallingEnabled()
                     && toolCallsUsed < MAX_READ_ONLY_TOOL_STEPS
@@ -308,7 +307,9 @@ public class TradingAgentOrchestrator {
                         .append(toolCallsUsed >= MAX_READ_ONLY_TOOL_STEPS
                                 ? "\n（已达工具调用上限，请立即给出最终 TRADE 或 SKIP JSON 决策）"
                                 : "\n请继续给出最终 TRADE 或 SKIP JSON 决策（或最多再查 1 次）。");
-                llmJson = aiAnalysisService.completeJson(runtime, systemPrompt, promptBuilder.toString());
+                llmJson = models.attempt(targetInst, runtime ->
+                        aiAnalysisService.completeJson(runtime, systemPrompt, promptBuilder.toString()));
+                llmModel = models.modelName();
             }
 
             String action = llmJson.path("action").asText("SKIP").trim().toUpperCase();

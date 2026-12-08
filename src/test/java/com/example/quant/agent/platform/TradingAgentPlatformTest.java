@@ -24,6 +24,8 @@ import java.util.Optional;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -213,8 +215,9 @@ class TradingAgentPlatformTest {
         assertThat(runs.get(2).getSummaryReason()).contains("FAKE-USDT-SWAP");
     }
 
-    @Test
-    void supportsBoundedReadOnlyToolCallingBeforeFinalDecision() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void supportsBoundedReadOnlyToolCallingBeforeFinalDecision(boolean failOnFollowUp) throws Exception {
         LlmRuntimeConfig aliceLlm = new LlmRuntimeConfig("https://api.deepseek.com/v1", "sk-alice", "deepseek-chat");
         when(llmProfileService.resolveRuntimeConfig(eq("alice"), any())).thenReturn(Optional.of(aliceLlm));
 
@@ -226,17 +229,25 @@ class TradingAgentPlatformTest {
         ));
         agentService.startForUser("alice", agent.id());
 
-        when(aiAnalysisService.completeJson(eq(aliceLlm), anyString(), anyString()))
-                .thenReturn(
-                        objectMapper.readTree("{\"action\":\"TOOL_CALL\",\"tool\":\"inspect_candidate_detail\",\"instId\":\"SOL-USDT-SWAP\",\"reason\":\"核对盘口深度与资金费率\"}"),
-                        objectMapper.readTree("{\"action\":\"TRADE\",\"instId\":\"SOL-USDT-SWAP\",\"reason\":\"盘口深度充足，确认入场\"}")
-                );
+        var backup = new LlmRuntimeConfig("https://backup.test", "test", "backup");
+        var tool = objectMapper.readTree("{\"action\":\"TOOL_CALL\",\"tool\":\"inspect_candidate_detail\",\"instId\":\"SOL-USDT-SWAP\"}");
+        var decision = objectMapper.readTree("{\"action\":\"TRADE\",\"instId\":\"SOL-USDT-SWAP\",\"reason\":\"盘口深度充足，确认入场\"}");
+        var primary = when(aiAnalysisService.completeJson(eq(aliceLlm), anyString(), anyString())).thenReturn(tool);
+        if (failOnFollowUp) {
+            when(llmProfileService.resolveRuntimeConfigs(eq("alice"), any())).thenReturn(List.of(aliceLlm, backup));
+            primary.thenThrow(new IllegalStateException("HTTP 503"));
+            when(aiAnalysisService.completeJson(eq(backup), anyString(), org.mockito.ArgumentMatchers.contains("只读工具返回 #1")))
+                    .thenReturn(decision);
+        } else {
+            primary.thenReturn(decision);
+        }
 
         ContractCandidate sol = sampleCandidate("SOL-USDT-SWAP", 84, new BigDecimal("82"));
         orchestrator.dispatchScan("scan-tool-1", List.of(sol), Map.of());
 
         assertThat(runs).hasSize(1);
         AgentRunView view = agentService.toRunView(runs.get(0));
+        assertThat(view.llmModel()).isEqualTo(failOnFollowUp ? backup.modelName() : aliceLlm.modelName());
         assertThat(view.decision()).isEqualTo("PAPER_TRADE");
         assertThat(view.steps()).extracting(AgentRunStep::stage)
                 .containsExactly("FILTER", "TOOL_CALL", "LLM_DECISION", "RISK_GATE", "EXECUTION");

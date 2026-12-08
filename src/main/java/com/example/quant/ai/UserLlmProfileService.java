@@ -5,13 +5,17 @@ import com.example.quant.account.OkxCredentialStore;
 import com.example.quant.auth.AuthUserContext;
 import java.net.URI;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 @Service
 public class UserLlmProfileService {
+    private static final Logger log = LoggerFactory.getLogger(UserLlmProfileService.class);
     private static final String PROVIDER_OPENAI_COMPATIBLE = "OPENAI_COMPATIBLE";
 
     private final UserLlmProfileRepository repository;
@@ -184,6 +188,26 @@ public class UserLlmProfileService {
             return repository.findByIdAndUserName(profileId, owner).map(this::toRuntimeConfig);
         }
         return resolveActiveRuntimeConfig(owner);
+    }
+
+    @Transactional(readOnly = true)
+    public List<LlmRuntimeConfig> resolveRuntimeConfigs(String username, Long preferredProfileId) {
+        var profiles = repository.findByUserNameOrderByActiveDescUpdatedAtDesc(normalizeUsername(username));
+        List<LlmRuntimeConfig> configs = new ArrayList<>(profiles.size());
+        for (var profile : profiles) {
+            try {
+                var config = toRuntimeConfig(profile);
+                if (preferredProfileId != null && preferredProfileId.equals(profile.getId())) {
+                    configs.add(0, config);
+                } else {
+                    configs.add(config);
+                }
+            } catch (RuntimeException ex) {
+                log.warn("Skipping unreadable LLM profile id={} model={} error={}",
+                        profile.getId(), profile.getModelName(), ex.getClass().getSimpleName());
+            }
+        }
+        return List.copyOf(configs);
     }
 
     private LlmRuntimeConfig toRuntimeConfig(UserLlmProfileEntity entity) {
